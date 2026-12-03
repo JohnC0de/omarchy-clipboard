@@ -19,7 +19,8 @@ opens this one instead. The history file is the same one the built-in uses, so
 the entries you already have stay.
 
 Update with `omarchy plugin update johnc0de.clipboard`. To go back to the
-built-in:
+built-in (it keeps 500 entries and drops previews and pins, so the history
+shrinks the moment it loads):
 
 ```bash
 omarchy plugin disable johnc0de.clipboard
