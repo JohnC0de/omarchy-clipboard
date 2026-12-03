@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "johnc0de.clipboard",
+  "name": "Clipboard (Raycast-style)",
+  "version": "1.0.0",
+  "author": "JohnC0de",
+  "description": "Clipboard history with filter tabs, link and image previews, OCR search and pins",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Clipboard.qml"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.clipboard"
+  }
+}

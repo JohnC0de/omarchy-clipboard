@@ -1,0 +1,356 @@
+#!/usr/bin/env perl
+# Preview metadata for the clipboard picker, one JSON line on stdout.
+#
+#   clipboard-meta link URL [--cache DIR]   page title, description, image, favicon
+#   clipboard-meta image PATH [--no-ocr]    dimensions, size and tesseract OCR text
+#
+# Uses only what a stock Omarchy install has: perl core modules, curl and
+# tesseract. Downloaded images go to the cache directory, so the picker never
+# loads a remote URL. Exits 1 when the target cannot be read, 2 on bad usage.
+
+use strict;
+use warnings;
+use Digest::SHA qw(sha256_hex);
+use Encode qw(decode encode);
+use File::Path qw(make_path);
+use File::Temp qw(tempfile);
+use JSON::PP ();
+
+my $usage = "usage: clipboard-meta link URL [--cache DIR] | image PATH [--no-ocr]\n";
+my $agent = "Mozilla/5.0 (compatible; omarchy-clipboard-preview/1.0; like facebookexternalhit)";
+my $page_limit = 1 << 20;
+my $preview_limit = 8 << 20;
+my $ocr_limit = 4000;
+my %image_ext = (
+  "image/png" => ".png", "image/jpeg" => ".jpg", "image/gif" => ".gif", "image/webp" => ".webp",
+  "image/svg+xml" => ".svg", "image/x-icon" => ".ico", "image/vnd.microsoft.icon" => ".ico", "image/bmp" => ".bmp",
+);
+
+my ($kind, $target, @rest) = @ARGV;
+unless (defined $kind && defined $target && length $target) { print STDERR $usage; exit 2 }
+my ($cache, $ocr) = ("", 1);
+while (@rest) {
+  my $arg = shift @rest;
+  if ($arg eq "--cache" && @rest) { $cache = shift @rest }
+  elsif ($arg eq "--no-ocr") { $ocr = 0 }
+  else { print STDERR $usage; exit 2 }
+}
+
+my $meta;
+if ($kind eq "link") {
+  $cache ||= ($ENV{XDG_CACHE_HOME} || "$ENV{HOME}/.cache") . "/omarchy-clipboard";
+  $meta = link_meta($target, $cache);
+} elsif ($kind eq "image") {
+  $meta = image_meta($target, $ocr);
+} else {
+  print STDERR $usage;
+  exit 2;
+}
+print JSON::PP->new->utf8->canonical->encode($meta), "\n";
+exit 0;
+
+sub fail { print STDERR "clipboard-meta: @_\n"; exit 1 }
+
+sub trim { my $s = shift // ""; $s =~ s/^\s+|\s+$//g; $s }
+
+sub first_non_empty {
+  for (@_) { my $v = trim($_); return $v if length $v }
+  return "";
+}
+
+sub cache_key { substr(sha256_hex(encode("UTF-8", shift)), 0, 32) }
+
+# Scheme, authority and path of an http(s) URL, or nothing.
+sub split_url {
+  my $url = shift // "";
+  return unless $url =~ m{^(https?)://([^/?#\s]+)([^#\s]*)}i;
+  return (lc $1, $2, length $3 ? $3 : "/");
+}
+
+sub host_name {
+  my $authority = shift;
+  $authority =~ s/^.*@//;
+  $authority =~ s/:\d+$//;
+  $authority = lc $authority;
+  $authority =~ s/^www\.//;
+  return $authority;
+}
+
+# Resolves ref against base the way a browser resolves an href.
+sub resolve {
+  my ($base, $ref) = @_;
+  $ref = trim($ref);
+  return "" unless length $ref;
+  if ($ref =~ m{^[a-z][a-z0-9+.-]*:}i) { return $ref =~ m{^https?://}i ? $ref : "" }
+  my ($scheme, $authority, $path) = split_url($base) or return "";
+  return "$scheme:$ref" if $ref =~ m{^//};
+  return "$scheme://$authority$ref" if $ref =~ m{^/};
+  $path =~ s/[?].*$//;
+  return "$scheme://$authority$path$ref" if $ref =~ /^[?]/;
+  $path =~ s{[^/]*$}{};
+  return "$scheme://$authority$path$ref";
+}
+
+# GET into a file. Returns the HTTP status, the media type and the final URL.
+sub fetch {
+  my ($url, $file) = @_;
+  open(my $curl, "-|", "curl", "--silent", "--location", "--max-redirs", "5", "--max-time", "8",
+    "--max-filesize", $preview_limit, "--user-agent", $agent,
+    "--header", "Accept: text/html,application/xhtml+xml,image/*;q=0.8,*/*;q=0.5",
+    "--output", $file, "--write-out", '%{http_code}\t%{content_type}\t%{url_effective}', "--", $url) or return (0, "", $url);
+  my $out = do { local $/; <$curl> } // "";
+  close $curl;
+  my ($status, $type, $final) = split /\t/, $out, 3;
+  $type = lc(trim((split /;/, $type // "")[0] // ""));
+  return (($status // 0) + 0, $type, $final || $url);
+}
+
+sub read_bytes {
+  my $path = shift;
+  open(my $fh, "<:raw", $path) or return "";
+  local $/;
+  return <$fh> // "";
+}
+
+sub temp_in {
+  my $dir = shift;
+  my ($fh, $path) = tempfile(".preview-XXXXXX", DIR => $dir);
+  close $fh;
+  return $path;
+}
+
+# Keeps a downloaded image as cache/key.ext; returns its path or "".
+sub keep_preview {
+  my ($tmp, $type, $cache, $key) = @_;
+  my $ext = $image_ext{$type};
+  my $size = -s $tmp;
+  unless ($ext && $size && $size <= $preview_limit) { unlink $tmp; return "" }
+  my $path = "$cache/$key$ext";
+  unless (rename $tmp, $path) { unlink $tmp; return "" }
+  return $path;
+}
+
+sub save_preview {
+  my ($src, $cache, $key) = @_;
+  my $tmp = temp_in($cache);
+  my ($status, $type) = fetch($src, $tmp);
+  if ($status != 200 || $type !~ m{^image/}) { unlink $tmp; return "" }
+  return keep_preview($tmp, $type, $cache, $key);
+}
+
+# One icon per host, shared by every entry of that host.
+sub favicon {
+  my ($page, $href, $cache) = @_;
+  my ($scheme, $authority) = split_url($page) or return "";
+  my $src = resolve($page, first_non_empty($href, "/favicon.ico")) or return "";
+  my $key = "favicon-" . cache_key("$scheme://$authority");
+  opendir(my $dh, $cache) or return "";
+  my ($existing) = grep { index($_, "$key.") == 0 } readdir $dh;
+  closedir $dh;
+  return "$cache/$existing" if $existing;
+  return save_preview($src, $cache, $key);
+}
+
+sub decode_entities {
+  my $s = shift;
+  my %named = (amp => "&", lt => "<", gt => ">", quot => '"', apos => "'", nbsp => " ");
+  $s =~ s/&#[xX]([0-9a-fA-F]+);/chr(hex $1)/ge;
+  $s =~ s/&#(\d+);/chr($1)/ge;
+  $s =~ s/&(amp|lt|gt|quot|apos|nbsp);/$named{$1}/g;
+  return $s;
+}
+
+sub attributes {
+  my $tag = shift;
+  my %attrs;
+  while ($tag =~ /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g) {
+    $attrs{lc $1} = decode_entities($2 // $3 // $4 // "");
+  }
+  return %attrs;
+}
+
+# Reads the head of an HTML page: <title>, <meta name|property> and the first
+# icon link. Everything after <body> is ignored.
+sub parse_page {
+  my $html = shift;
+  $html =~ s/<!--.*?-->//gs;
+  $html =~ s/<body\b.*//is;
+  my %page;
+  if ($html =~ m{<title\b[^>]*>(.*?)</title>}is) {
+    $page{title} = trim(decode_entities($1) =~ s/\s+/ /gr);
+  }
+  while ($html =~ /<meta\b([^>]*)>/gis) {
+    my %attrs = attributes($1);
+    my $key = lc first_non_empty($attrs{property}, $attrs{name});
+    $page{$key} = trim($attrs{content}) if length $key && !length($page{$key} // "");
+  }
+  while ($html =~ /<link\b([^>]*)>/gis) {
+    my %attrs = attributes($1);
+    if ((" " . lc($attrs{rel} // "") . " ") =~ / icon / && length($attrs{href} // "")) {
+      $page{icon} = $attrs{href};
+      last;
+    }
+  }
+  return %page;
+}
+
+# YouTube answers title, channel and thumbnail through oEmbed, without an API
+# key and without requesting the video page itself.
+sub youtube_meta {
+  my ($url, $cache, $key) = @_;
+  my $tmp = temp_in($cache);
+  (my $escaped = encode("UTF-8", $url)) =~ s/([^A-Za-z0-9\-._~])/sprintf("%%%02X", ord $1)/ge;
+  my ($status) = fetch("https://www.youtube.com/oembed?format=json&url=$escaped", $tmp);
+  my $body = read_bytes($tmp);
+  unlink $tmp;
+  return unless $status == 200;
+  my $video = eval { JSON::PP->new->utf8->decode($body) };
+  return unless ref $video eq "HASH" && length($video->{title} // "");
+  my %meta = (kind => "video", title => $video->{title}, site => first_non_empty($video->{provider_name}, "YouTube"));
+  $meta{author} = $video->{author_name} if length($video->{author_name} // "");
+  if (my $thumb = $video->{thumbnail_url}) {
+    my $image = save_preview($thumb, $cache, $key);
+    $meta{image} = $image if $image;
+  }
+  return \%meta;
+}
+
+sub link_meta {
+  my ($raw, $cache) = @_;
+  my $url = trim($raw);
+  my ($scheme, $authority) = split_url($url) or fail("not an http(s) URL: $raw");
+  make_path($cache, { mode => 0700 }) unless -d $cache;
+  my %meta = (kind => "link", host => host_name($authority));
+  my $key = cache_key($url);
+
+  if ($meta{host} =~ /^(?:(?:m|music)\.)?youtube\.com$|^youtu\.be$/) {
+    if (my $video = youtube_meta($url, $cache, $key)) {
+      $video->{host} = $meta{host};
+      my $icon = favicon($url, "", $cache);
+      $video->{favicon} = $icon if $icon;
+      return $video;
+    }
+  }
+
+  my $tmp = temp_in($cache);
+  my ($status, $type, $final) = fetch($url, $tmp);
+  if (!$status || $status >= 400) { unlink $tmp; fail("$url: HTTP " . ($status || "error")) }
+  if (my (undef, $final_authority) = split_url($final)) { $meta{host} = host_name($final_authority) }
+  $meta{contentType} = $type if length $type;
+
+  if ($type =~ m{^image/}) {
+    $meta{kind} = "image";
+    my $image = keep_preview($tmp, $type, $cache, $key);
+    $meta{image} = $image if $image;
+    return \%meta;
+  }
+  unless ($type eq "text/html" || $type eq "application/xhtml+xml") { unlink $tmp; return \%meta }
+
+  my $bytes = read_bytes($tmp);
+  unlink $tmp;
+  $bytes = substr($bytes, 0, $page_limit);
+  my $html = eval { decode("UTF-8", $bytes, Encode::FB_CROAK) } // decode("ISO-8859-1", $bytes);
+  my %page = parse_page($html);
+
+  my %fields = (
+    title => first_non_empty($page{"og:title"}, $page{"twitter:title"}, $page{title}),
+    description => first_non_empty($page{"og:description"}, $page{"twitter:description"}, $page{description}),
+    site => first_non_empty($page{"og:site_name"}),
+    author => first_non_empty($page{author}),
+  );
+  $meta{$_} = $fields{$_} for grep { length $fields{$_} } keys %fields;
+  if (my $src = first_non_empty($page{"og:image"}, $page{"og:image:url"}, $page{"twitter:image"})) {
+    if (my $abs = resolve($final, $src)) {
+      my $image = save_preview($abs, $cache, $key);
+      $meta{image} = $image if $image;
+    }
+  }
+  my $icon = favicon($final, $page{icon}, $cache);
+  $meta{favicon} = $icon if $icon;
+  return \%meta;
+}
+
+# Width and height from the file header: PNG, GIF, JPEG, WebP and BMP.
+sub image_size {
+  my $path = shift;
+  open(my $fh, "<:raw", $path) or return;
+  my $head = "";
+  read($fh, $head, 64);
+  return unpack("NN", substr($head, 16, 8)) if $head =~ /^\x89PNG\r\n\x1a\n.{4}IHDR/s;
+  return unpack("vv", substr($head, 6, 4)) if $head =~ /^GIF8[79]a/;
+  if ($head =~ /^BM/ && length $head >= 26) {
+    my ($w, $h) = unpack("l<l<", substr($head, 18, 8));
+    return ($w, abs $h);
+  }
+  if ($head =~ /^RIFF.{4}WEBP(VP8[ LX])/s) {
+    my $chunk = $1;
+    if ($chunk eq "VP8 ") {
+      my ($w, $h) = unpack("vv", substr($head, 26, 4));
+      return ($w & 0x3fff, $h & 0x3fff);
+    }
+    if ($chunk eq "VP8L") {
+      my $bits = unpack("V", substr($head, 21, 4));
+      return (($bits & 0x3fff) + 1, (($bits >> 14) & 0x3fff) + 1);
+    }
+    my @b = unpack("C6", substr($head, 24, 6));
+    return (1 + ($b[0] | $b[1] << 8 | $b[2] << 16), 1 + ($b[3] | $b[4] << 8 | $b[5] << 16));
+  }
+  if ($head =~ /^\xff\xd8/) {
+    seek($fh, 2, 0);
+    while (1) {
+      my $marker = "";
+      read($fh, $marker, 2) == 2 or return;
+      my ($ff, $code) = unpack("CC", $marker);
+      return unless $ff == 0xff;
+      next if $code == 0x01 || ($code >= 0xd0 && $code <= 0xd8);
+      my $len = "";
+      read($fh, $len, 2) == 2 or return;
+      my $size = unpack("n", $len);
+      if ($code >= 0xc0 && $code <= 0xcf && $code != 0xc4 && $code != 0xc8 && $code != 0xcc) {
+        my $sof = "";
+        read($fh, $sof, 5) == 5 or return;
+        my ($h, $w) = unpack("xnn", $sof);
+        return ($w, $h);
+      }
+      seek($fh, $size - 2, 1) or return;
+    }
+  }
+  return;
+}
+
+# OCR languages: OMARCHY_CLIPBOARD_OCR_LANGS (tesseract's "eng+por" form), else
+# every installed language pack except the orientation-only osd.
+sub ocr_langs {
+  return $ENV{OMARCHY_CLIPBOARD_OCR_LANGS} if $ENV{OMARCHY_CLIPBOARD_OCR_LANGS};
+  my @lines = `tesseract --list-langs 2>/dev/null`;
+  shift @lines;
+  my @langs = grep { /^[a-z_]+$/i && $_ ne "osd" && $_ ne "equ" } map { trim($_) } @lines;
+  return @langs ? join("+", @langs) : "eng";
+}
+
+# Runs tesseract when it is installed, so screenshots are searchable by the
+# text inside them. A missing engine or a failed run leaves no text.
+sub image_text {
+  my $path = shift;
+  return "" unless grep { -x "$_/tesseract" } split /:/, $ENV{PATH} // "";
+  open(my $ocr, "-|", "timeout", "30", "tesseract", $path, "stdout", "-l", ocr_langs()) or return "";
+  my $text = do { local $/; <$ocr> } // "";
+  close $ocr;
+  return "" if $?;
+  $text = eval { decode("UTF-8", $text) } // "";
+  $text = join(" ", split " ", $text);
+  return length $text > $ocr_limit ? substr($text, 0, $ocr_limit) : $text;
+}
+
+sub image_meta {
+  my ($path, $with_ocr) = @_;
+  -f $path or fail("no such file: $path");
+  my %meta = (kind => "image", bytes => (-s $path) + 0);
+  my ($w, $h) = image_size($path);
+  ($meta{width}, $meta{height}) = ($w + 0, $h + 0) if $w && $h;
+  if ($with_ocr) {
+    my $text = image_text($path);
+    $meta{ocr} = $text if length $text;
+  }
+  return \%meta;
+}
