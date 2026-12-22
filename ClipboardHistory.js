@@ -1,10 +1,7 @@
-// Kinds the picker filters by, in tab order. "all" and "pinned" are views,
-// the rest are what entryKind returns.
 var filterKinds = ["all", "text", "link", "image", "file", "color", "pinned"]
 var filterLabels = { all: "All", text: "Text", link: "Links", image: "Images", file: "Files", color: "Colors", pinned: "Pinned" }
 
-// Preview fields `clipboard-meta` writes. Only these survive a load, as
-// strings or numbers, so a malformed history file cannot inject anything else.
+// Allowlist of clipboard-meta fields surviving history load.
 var metaStrings = ["kind", "title", "description", "site", "author", "host", "contentType", "image", "favicon", "ocr"]
 var metaNumbers = ["width", "height", "bytes", "fetchedAt"]
 
@@ -24,8 +21,7 @@ function normalizeMeta(value) {
   return any ? meta : null
 }
 
-// History fields this plugin adds to an entry. The upstream paste helpers read
-// only type, text, path and mime, so the extra fields never reach them.
+// Our additions to an entry. The upstream paste helpers read only type, text, path and mime.
 function copyDetails(entry, value) {
   var copiedAt = Number(value.copiedAt)
   if (isFinite(copiedAt) && copiedAt > 0) entry.copiedAt = copiedAt
@@ -68,9 +64,7 @@ function normalizeEntry(value) {
   return null
 }
 
-// Copies that differ only in surrounding whitespace or line endings are one
-// entry. Images are already content-addressed: capture.sh names each file by
-// its sha256, so the path is the content key.
+// capture.sh names image files by sha256, so path is the content key.
 function dedupKey(entry) {
   if (!entry) return ""
   if (entry.type === "image") return "image:" + String(entry.path || "")
@@ -85,8 +79,6 @@ function limitOf(limit, fallback) {
   return Math.max(0, max)
 }
 
-// Normalizes, drops duplicates (the newest copy wins) and caps the list, so
-// the in-memory history never holds two entries with the same dedupKey.
 function parseHistory(raw, limit) {
   var max = limitOf(limit, Infinity)
   var parsed
@@ -117,10 +109,7 @@ function keySet(history) {
   return keys
 }
 
-// A repeat copy keeps what the older twin learned: its first copy time, its
-// count, its pin and its fetched preview. A paste from the picker (reused)
-// also copies through the clipboard; it moves the entry to the top but is not
-// a new copy, so it keeps the source app and the count.
+// reused: picker paste re-triggers clipboard watcher; keep source app and copyCount.
 function mergeRepeat(entry, older, reused) {
   var first = older.firstCopiedAt || older.copiedAt
   if (first) entry.firstCopiedAt = first
@@ -132,16 +121,12 @@ function mergeRepeat(entry, older, reused) {
     entry.copyCount = (older.copyCount || 1) + 1
   }
   if (older.pinned) entry.pinned = true
-  // A failed preview is not carried over, so a new copy tries again.
+  // Drop failed previews so a repeat copy retries.
   if (!entry.meta && older.meta && !older.meta.failed) entry.meta = older.meta
   return entry
 }
 
-// history holds normalized, unique entries and keys is its keySet; both stay
-// in sync. A new copy costs one Set lookup and one array copy. Only a repeat
-// copy scans the history to drop its older twin. Overflow drops the oldest
-// unpinned entries; pinned entries never leave by overflow. Returns the next
-// history and the entries that left it, so their files can go.
+// Keeps history and keys Set in sync; overflow drops oldest unpinned entries.
 function addEntry(history, entry, limit, keys, reused) {
   var values = Array.isArray(history) ? history : []
   var normalized = normalizeEntry(entry)
@@ -156,14 +141,13 @@ function addEntry(history, entry, limit, keys, reused) {
     for (var i = 0; i < values.length; i++) {
       if (dedupKey(values[i]) === key) {
         mergeRepeat(normalized, values[i], reused)
-        // The same image file stays referenced by the new entry, and so does
-        // the preview the merge carried over: keep both.
+        // Keep shared image file and carried-over preview from cleanup.
         if (values[i].type !== "image" && values[i].meta !== normalized.meta) dropped.push(values[i])
         continue
       }
       next.push(values[i])
     }
-    // The merge adds fields out of order; a reload would rewrite the file.
+    // Re-normalize key order so reload doesn't rewrite the file.
     next[0] = normalizeEntry(next[0])
   } else {
     next = next.concat(values)
@@ -190,8 +174,7 @@ function removeEntryAt(history, index, keys) {
   return { history: next, dropped: removed }
 }
 
-// Returns a history where the entry at index is replaced by change(copy).
-// Entries are never mutated in place: a dropped twin may still share them.
+// Shallow-copy entry: dropped twins may still reference the old object.
 function updateEntryAt(history, index, change) {
   var values = Array.isArray(history) ? history : []
   if (index < 0 || index >= values.length) return values
@@ -216,10 +199,7 @@ function insideDir(path, dir) {
   return prefix.length > 1 && path.indexOf(prefix) === 0 && name && name.indexOf("/") < 0 && name.indexOf("..") < 0
 }
 
-// Files the dropped entries owned: captured images in imageDir and link
-// previews in cacheDir. Favicons are shared by every entry of a host and stay.
-// Only files directly inside those dirs are returned, so a malformed history
-// entry can never point the cleanup elsewhere.
+// Restrict deletion to direct children of imageDir/cacheDir; favicons are host-shared and kept.
 function droppedImagePaths(dropped, imageDir, cacheDir) {
   var paths = []
   for (var i = 0; i < dropped.length; i++) {
@@ -302,8 +282,6 @@ function hslToRgb(h, s, l) {
   return [channel(h + 1 / 3) * 255, channel(h) * 255, channel(h - 1 / 3) * 255]
 }
 
-// A copied CSS color as a QML "#aarrggbb" string, or "" when the text is not
-// one color. Accepts #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(a)() and hsl(a)().
 function colorValue(entry) {
   if (!entry || entry.type !== "text") return ""
   var text = String(entry.text || "").trim().toLowerCase()
@@ -340,9 +318,7 @@ function entryKind(entry) {
   return "text"
 }
 
-// One-time links (sign-in, password reset, invites, signed downloads) can be
-// spent by a single GET, so the picker never fetches them on its own. The
-// YouTube preview reads oEmbed, not the URL, and is always safe.
+// Skip auto-GET on one-time auth/reset links; YouTube uses oEmbed (safe).
 function autoFetchable(url) {
   var text = String(url || "")
   if (/^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(text)) return true
@@ -382,16 +358,13 @@ function fullText(entry) {
   return String(entry.text || "")
 }
 
-// The picker only ever searches and renders a prefix of an entry, so scan and
-// render just that much. A single huge paste otherwise costs hundreds of
-// megabytes of string work on every keystroke and stalls the whole shell.
-// Pasting reads the full entry back from history by index, so nothing is lost.
+// Cap search/render prefix to avoid stalling shell on huge pastes; paste reads full entry.
 var displayTextLimit = 8192
 
 function cappedEntry(entry) {
   if (!entry || entry.type !== "text" || entry.text.length <= displayTextLimit) return entry
 
-  // Cut on a line break so a file:// URI never truncates into a bogus path.
+  // Cut at newline so file:// URIs aren't truncated mid-path.
   var cut = entry.text.lastIndexOf("\n", displayTextLimit)
   var capped = Object.assign({}, entry)
   capped.text = entry.text.slice(0, cut > 0 ? cut : displayTextLimit)
@@ -408,8 +381,6 @@ function searchableText(entry) {
   return parts.join(" ")
 }
 
-// Lowercased search text and kind per entry, built once per history change
-// instead of once per entry on every keystroke or tab switch.
 function searchIndex(history) {
   var values = Array.isArray(history) ? history : []
   var text = new Array(values.length)
@@ -428,7 +399,6 @@ function matchesFilter(entry, kind, filter) {
   return kind === filter
 }
 
-// "com.mitchellh.ghostty" -> "ghostty", "org.gnome.Nautilus" -> "Nautilus".
 function appName(app) {
   var parts = String(app || "").split(".")
   return parts[parts.length - 1]
@@ -439,8 +409,6 @@ function hostOf(url) {
   return match ? match[1].replace(/^www\./, "") : ""
 }
 
-// The second line of a row: where the copy came from and when. The title
-// already holds an image's size and an old screenshot's capture time.
 function rowSubtitle(entry, kind, now) {
   var parts = []
   var meta = entry.meta || {}
@@ -473,8 +441,6 @@ function rowFor(entry, kind, index, now) {
   }
 }
 
-// history holds normalized entries; search is its searchIndex. Pinned entries
-// come first, then the rest, each in history order (newest first).
 function displayRows(history, query, limit, search, filter, now) {
   var values = Array.isArray(history) ? history : []
   var needle = String(query || "").trim().toLowerCase()
@@ -483,8 +449,7 @@ function displayRows(history, query, limit, search, filter, now) {
 
   var pinned = []
   var rest = []
-  // Pinned entries can sit anywhere in the history, so the scan always runs
-  // to the end; only rows that will show pay for rowFor.
+  // Pinned entries can sit anywhere; scan to end without calling rowFor past max.
   for (var i = 0; i < values.length; i++) {
     var entry = values[i]
     if (!entry.pinned && rest.length >= max) continue
@@ -525,8 +490,6 @@ function formatBytes(bytes) {
 
 var kindLabels = { text: "Text", link: "Link", image: "Image", file: "File", color: "Color" }
 
-// Label and value rows for the information block under the preview, in the
-// order Raycast shows them: what it is, where it came from, when.
 function detailFields(entry, now) {
   if (!entry) return []
   var kind = entryKind(entry)

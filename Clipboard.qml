@@ -18,24 +18,18 @@ Item {
   property bool cursorActive: false
   property bool clearConfirmOpen: false
   property var history: []
-  // dedupKey of every history entry, kept in sync with history.
   property var historyKeys: new Set()
-  // searchIndex of history (search text and kind per entry); null until the
-  // picker needs it after a change.
   property var searchCache: null
-  // Last text this plugin wrote, so the watcher skips reparsing its own save.
-  property var savedText: ""
-  // The entry under the cursor and its history index, for the detail pane.
+  property int savedLen: -1
+  property int savedHash: 0
   property var activeEntry: null
   property int activeHistoryIndex: -1
   property double now: Date.now()
 
-  // A paste from the picker copies through the clipboard too. The watcher
-  // sees that copy; reuseKey marks it as a reuse, not a new copy.
+  // Marks picker-triggered copies so the watcher treats them as reuse, not new copies.
   property string reuseKey: ""
   property double reuseUntil: 0
 
-  // Preview metadata jobs (the bundled `clipboard-meta`), one at a time.
   property var metaQueue: []
   property var metaTried: new Set()
   property string metaJobKey: ""
@@ -46,9 +40,7 @@ Item {
   property string cacheDir: (Quickshell.env("XDG_CACHE_HOME") || root.home + "/.cache") + "/omarchy-clipboard"
   property string metaBin: decodeURIComponent(String(Qt.resolvedUrl("clipboard-meta")).replace(/^file:\/\//, ""))
   property string captureScript: root.omarchyPath + "/shell/plugins/clipboard/capture.sh"
-  // Shares the [menu] surface tokens — themes that style the menu also
-  // style the clipboard. Selected-row colors composed in the
-  // singleton so consumers drop them straight into Rectangle bindings.
+  // Reuses [menu] surface tokens so themes styling the menu also style clipboard.
   property color background: Commons.Color.menu.background
   property color foreground: Commons.Color.menu.text
   property color border: Commons.Color.menu.border
@@ -85,6 +77,7 @@ Item {
 
   function close() {
     root.cancelClearHistory()
+    root.searchCache = null
     root.opened = false
   }
 
@@ -102,19 +95,33 @@ Item {
     root.searchCache = null
   }
 
+  function textHash(text) {
+    var h = 2166136261
+    for (var i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i)
+      h = Math.imul(h, 16777619)
+    }
+    return h | 0
+  }
+
   function loadHistory(raw) {
-    if (raw === root.savedText) return
+    if (raw.length === root.savedLen && root.textHash(raw) === root.savedHash) return
     root.setHistory(ClipboardHistory.parseHistory(raw, root.historyLimit))
     root.historyKeys = ClipboardHistory.keySet(root.history)
-    // The paste helpers read entries from the file by index, so the file must
-    // hold exactly the deduplicated list that the picker shows.
-    if (JSON.stringify(root.history) + "\n" !== raw) root.saveHistory()
+    // Paste helpers index into the file directly; keep it synced with deduplicated history.
+    var serialized = JSON.stringify(root.history) + "\n"
+    if (serialized !== raw) root.writeHistory(serialized)
     if (root.opened) root.rebuildDisplay(root.activeHistoryIndex)
   }
 
+  function writeHistory(text) {
+    root.savedLen = text.length
+    root.savedHash = root.textHash(text)
+    historyFile.setText(text)
+  }
+
   function saveHistory() {
-    root.savedText = JSON.stringify(root.history) + "\n"
-    historyFile.setText(root.savedText)
+    root.writeHistory(JSON.stringify(root.history) + "\n")
   }
 
   function deleteImages(entries) {
@@ -137,7 +144,6 @@ Item {
     root.setHistory(result.history)
     root.saveHistory()
     root.deleteImages(result.dropped)
-    // A new copy of an entry without a preview tries again.
     if (root.history.length > 0 && ClipboardHistory.dedupKey(root.history[0]) === key) {
       root.metaTried.delete(key)
       root.queueMeta(root.history[0], false)
@@ -149,8 +155,6 @@ Item {
     root.addClipboardEntry(ClipboardHistory.parseEntryJson(line))
   }
 
-  // Images get size and OCR text; links get title, description, thumbnail and
-  // favicon. Only one-time-looking links wait for an explicit Ctrl+R (force).
   function queueMeta(entry, force) {
     if (!entry) return
     var key = ClipboardHistory.dedupKey(entry)
@@ -197,7 +201,7 @@ Item {
     var index = ClipboardHistory.indexOfKey(root.history, key)
     if (index >= 0) {
       root.setHistory(ClipboardHistory.updateEntryAt(root.history, index, function(entry) {
-        // A failed refresh keeps the preview that was already there.
+        // Preserve existing good preview when a refresh fails.
         if (!(meta.failed && entry.meta && !entry.meta.failed)) entry.meta = ClipboardHistory.normalizeMeta(meta)
         return entry
       }))
@@ -237,7 +241,6 @@ Item {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
-  // Clear keeps pinned entries, as Raycast does.
   function confirmClearHistory() {
     var kept = root.history.filter(function(entry) { return entry.pinned })
     root.deleteImages(root.history.filter(function(entry) { return !entry.pinned }))
@@ -272,8 +275,7 @@ Item {
     root.rebuildDisplay(-1)
   }
 
-  // keepHistoryIndex, when it is still listed, keeps the cursor on that entry
-  // across a rebuild (a pin moves it, a new copy shifts every index by one).
+  // keepHistoryIndex preserves cursor across pin/copy shifts.
   function rebuildDisplay(keepHistoryIndex) {
     if (!root.searchCache) root.searchCache = ClipboardHistory.searchIndex(root.history)
     var rows = ClipboardHistory.displayRows(root.history, root.filterText, 50, root.searchCache, root.kindFilter, root.now)
@@ -441,8 +443,7 @@ Item {
     onFileChanged: reload()
   }
 
-  // Old entries get their preview when the cursor rests on them, not all at
-  // once: a fresh history of 5000 entries would otherwise fetch for minutes.
+  // Lazy-fetch previews on cursor rest to avoid bulk-fetching 5000 entries.
   Timer {
     id: metaDelay
     interval: 300
@@ -459,9 +460,7 @@ Item {
     onRunningChanged: if (!running) Qt.callLater(root.runNextMeta)
   }
 
-  // Reap watchers left behind by a previous shell instance, then start our
-  // own. The pdeathsig on the watchers makes the kernel kill them whenever
-  // the shell exits, however it exits, so no further lifecycle management.
+  // Reap stale watchers; --pdeathsig TERM ensures kernel cleans up ours on shell exit.
   Process {
     id: initProc
     command: ["pkill", "-f", "wl-paste .*--watch .*/shell/plugins/clipboard/capture\\.sh"]
@@ -499,9 +498,7 @@ Item {
     }
   }
 
-  // A watcher that dies takes clipboard history with it, silently: copying still
-  // works, the picker still opens, and the old entries are all still there, so
-  // nothing recorded until the next shell reload. Bring it back instead.
+  // Auto-restart dead watchers so history capture never silently stops.
   Timer {
     id: watchRestartTimer
     interval: 1000
@@ -883,7 +880,6 @@ Item {
                 visible: detail.entry !== null
                 clip: true
 
-                // Images, link cards and video thumbnails.
                 SizedImage {
                   id: previewImage
                   anchors.left: parent.left
@@ -966,7 +962,6 @@ Item {
                   }
                 }
 
-                // Colors: a large swatch with the value under it.
                 Rectangle {
                   visible: detail.kind === "color"
                   anchors.left: parent.left

@@ -1,12 +1,6 @@
 #!/usr/bin/env perl
-# Preview metadata for the clipboard picker, one JSON line on stdout.
-#
-#   clipboard-meta link URL [--cache DIR]   page title, description, image, favicon
-#   clipboard-meta image PATH [--no-ocr]    dimensions, size and tesseract OCR text
-#
-# Uses only what a stock Omarchy install has: perl core modules, curl and
-# tesseract. Downloaded images go to the cache directory, so the picker never
-# loads a remote URL. Exits 1 when the target cannot be read, 2 on bad usage.
+# Preview metadata for clipboard picker (one JSON line on stdout; exit 1 on read error, 2 on bad usage).
+# Uses only stock Perl core, curl, and tesseract; caches images locally so picker never fetches remote URLs.
 
 use strict;
 use warnings;
@@ -27,12 +21,16 @@ my %image_ext = (
 );
 
 my ($kind, $target, @rest) = @ARGV;
+if (grep { /^(?:-h|--help)$/ } @ARGV) {
+  print $usage, "Print one JSON object. link fetches previews into the cache (default: XDG_CACHE_HOME/omarchy-clipboard). image runs tesseract unless --no-ocr.\n";
+  exit 0;
+}
 unless (defined $kind && defined $target && length $target) { print STDERR $usage; exit 2 }
 my ($cache, $ocr) = ("", 1);
 while (@rest) {
   my $arg = shift @rest;
-  if ($arg eq "--cache" && @rest) { $cache = shift @rest }
-  elsif ($arg eq "--no-ocr") { $ocr = 0 }
+  if ($kind eq "link" && $arg eq "--cache" && @rest && length $rest[0]) { $cache = shift @rest }
+  elsif ($kind eq "image" && $arg eq "--no-ocr") { $ocr = 0 }
   else { print STDERR $usage; exit 2 }
 }
 
@@ -60,7 +58,6 @@ sub first_non_empty {
 
 sub cache_key { substr(sha256_hex(encode("UTF-8", shift)), 0, 32) }
 
-# Scheme, authority and path of an http(s) URL, or nothing.
 sub split_url {
   my $url = shift // "";
   return unless $url =~ m{^(https?)://([^/?#\s]+)([^#\s]*)}i;
@@ -76,7 +73,6 @@ sub host_name {
   return $authority;
 }
 
-# Resolves ref against base the way a browser resolves an href.
 sub resolve {
   my ($base, $ref) = @_;
   $ref = trim($ref);
@@ -91,7 +87,6 @@ sub resolve {
   return "$scheme://$authority$path$ref";
 }
 
-# GET into a file. Returns the HTTP status, the media type and the final URL.
 sub fetch {
   my ($url, $file) = @_;
   open(my $curl, "-|", "curl", "--silent", "--location", "--max-redirs", "5", "--max-time", "8",
@@ -119,7 +114,6 @@ sub temp_in {
   return $path;
 }
 
-# Keeps a downloaded image as cache/key.ext; returns its path or "".
 sub keep_preview {
   my ($tmp, $type, $cache, $key) = @_;
   my $ext = $image_ext{$type};
@@ -138,7 +132,6 @@ sub save_preview {
   return keep_preview($tmp, $type, $cache, $key);
 }
 
-# One icon per host, shared by every entry of that host.
 sub favicon {
   my ($page, $href, $cache) = @_;
   my ($scheme, $authority) = split_url($page) or return "";
@@ -169,8 +162,6 @@ sub attributes {
   return %attrs;
 }
 
-# Reads the head of an HTML page: <title>, <meta name|property> and the first
-# icon link. Everything after <body> is ignored.
 sub parse_page {
   my $html = shift;
   $html =~ s/<!--.*?-->//gs;
@@ -194,8 +185,7 @@ sub parse_page {
   return %page;
 }
 
-# YouTube answers title, channel and thumbnail through oEmbed, without an API
-# key and without requesting the video page itself.
+# Use YouTube oEmbed to avoid API key and fetching the video page.
 sub youtube_meta {
   my ($url, $cache, $key) = @_;
   my $tmp = temp_in($cache);
@@ -270,7 +260,6 @@ sub link_meta {
   return \%meta;
 }
 
-# Width and height from the file header: PNG, GIF, JPEG, WebP and BMP.
 sub image_size {
   my $path = shift;
   open(my $fh, "<:raw", $path) or return;
@@ -318,8 +307,7 @@ sub image_size {
   return;
 }
 
-# OCR languages: OMARCHY_CLIPBOARD_OCR_LANGS (tesseract's "eng+por" form), else
-# every installed language pack except the orientation-only osd.
+# OMARCHY_CLIPBOARD_OCR_LANGS ("eng+por"), else all installed packs minus osd/equ.
 sub ocr_langs {
   return $ENV{OMARCHY_CLIPBOARD_OCR_LANGS} if $ENV{OMARCHY_CLIPBOARD_OCR_LANGS};
   my @lines = `tesseract --list-langs 2>/dev/null`;
@@ -328,8 +316,6 @@ sub ocr_langs {
   return @langs ? join("+", @langs) : "eng";
 }
 
-# Runs tesseract when it is installed, so screenshots are searchable by the
-# text inside them. A missing engine or a failed run leaves no text.
 sub image_text {
   my $path = shift;
   return "" unless grep { -x "$_/tesseract" } split /:/, $ENV{PATH} // "";
