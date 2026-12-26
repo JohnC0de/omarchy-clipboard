@@ -4,7 +4,7 @@ A replacement for Omarchy's built-in clipboard picker, styled after Raycast's
 clipboard history: filter tabs, link and image previews, search through the
 text inside screenshots, and pins.
 
-![The picker searching "caveman" in the Images tab](screenshot.png)
+![The picker on the All tab, with a copied image selected and previewed](screenshot.png)
 
 ## Install
 
@@ -29,20 +29,27 @@ omarchy plugin remove johnc0de.clipboard
 
 ## What it adds
 
-- **Tabs.** All, Text, Links, Images, Files, Colors and Pinned. A single
-  `http(s)` URL is a link, `file://` lines are files, and one CSS color
-  (`#hex`, `rgb()`, `hsl()`) is a color.
-- **Rows.** A thumbnail, favicon, color swatch or icon, a title, then the site,
-  the app you copied from and when.
-- **Details.** The image or link card (Open Graph image, title and
-  description, or the YouTube thumbnail), a color swatch, or the text. Below
-  it, an Information block: type, source app, dimensions, size, characters,
-  words, lines, times copied, and first and last copy.
+- **Opens where you need it.** `Ctrl + V` already pastes the newest copy, so the
+  cursor starts on the one before it.
+- **Recent copies are large.** The last 10 minutes show up to four lines of text
+  and a big thumbnail. Older entries take one line each, grouped by day, back to
+  the first entry in the history.
+- **Titles that tell entries apart.** Images are titled with the text inside
+  them. When two texts start the same, the shared part is dimmed and the part
+  that differs stays visible.
+- **Tabs.** Pinned, All, Text, Links, Images, Files and Colors. It opens on All,
+  so `←` goes straight to Pinned. A single `http(s)` URL is a link, `file://`
+  lines are files, and one CSS color (`#hex`, `rgb()`, `hsl()`) is a color.
+- **Pins.** Each pin has a name and a fixed place. Hold `Ctrl` in any tab to see
+  them, and add the number to paste one. Pins stay out of the other tabs unless
+  a search matches them. Overflow never removes them, and `Shift + Delete` keeps
+  them when it clears the history.
+- **Preview.** The whole image, the link card (Open Graph image, title and
+  description, or the YouTube thumbnail), a color swatch, or the text, with one
+  line below for the app, time and size.
 - **Search.** Covers the text, the source app, link titles, descriptions and
-  sites, and the OCR text of images, so a screenshot turns up when you search
-  for a word inside it.
-- **Pins.** Pinned entries list first. Overflow never removes them, and
-  `Shift + Delete` keeps them when it clears the history.
+  sites, pin names, and the OCR text of images, and shows the passage that
+  matched.
 - **Larger history.** 5000 entries instead of 500. Copies that differ only in
   surrounding whitespace or line endings count as one entry. Image files are
   deleted when their entry leaves the history.
@@ -54,8 +61,13 @@ omarchy plugin remove johnc0de.clipboard
 | `Enter` | Paste |
 | `Shift + Enter` | Copy |
 | `Alt + Enter` | Open the link, file or image |
-| `Tab` / `Shift + Tab` | Next or previous tab |
-| `Ctrl + P` | Pin or unpin |
+| `→` / `←` or `Tab` / `Shift + Tab` | Next or previous tab |
+| `Ctrl + 1` to `Ctrl + 9` | Paste that pin |
+| `Ctrl + ↓` / `Ctrl + ↑` | Next or previous day |
+| `Shift + ↓` / `Shift + ↑` | Scroll the preview |
+| `Ctrl + P` | Pin and name, or unpin |
+| `Ctrl + E` | Rename a pin |
+| `Alt + ↑` / `Alt + ↓` | Reorder pins |
 | `Ctrl + R` | Fetch or refresh the preview |
 | `Delete` | Remove the entry |
 | `Shift + Delete` | Clear the history, except pins |
@@ -83,8 +95,8 @@ one job at a time at low priority.
 ## Files
 
 - `~/.local/state/omarchy/clipboard-history.json`: the history, shared with the
-  built-in picker. The extra fields (`meta`, `app`, `copiedAt`, `pinned`) are
-  ignored by Omarchy's paste helpers.
+  built-in picker. The extra fields (`meta`, `app`, `copiedAt`, `pinned`,
+  `pinName`, `pinOrder`) are ignored by Omarchy's paste helpers.
 - `~/.local/state/omarchy/clipboard-images/`: copied images.
 - `~/.cache/omarchy-clipboard/`: link previews and favicons.
 

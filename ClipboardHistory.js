@@ -1,4 +1,4 @@
-var filterKinds = ["all", "text", "link", "image", "file", "color", "pinned"]
+var filterKinds = ["pinned", "all", "text", "link", "image", "file", "color"]
 var filterLabels = { all: "All", text: "Text", link: "Links", image: "Images", file: "Files", color: "Colors", pinned: "Pinned" }
 
 // Allowlist of clipboard-meta fields surviving history load.
@@ -30,7 +30,12 @@ function copyDetails(entry, value) {
   var copyCount = Math.floor(Number(value.copyCount))
   if (isFinite(copyCount) && copyCount > 1) entry.copyCount = copyCount
   if (typeof value.app === "string" && value.app) entry.app = value.app.slice(0, 128)
-  if (value.pinned === true) entry.pinned = true
+  if (value.pinned === true) {
+    entry.pinned = true
+    if (typeof value.pinName === "string" && value.pinName.trim()) entry.pinName = value.pinName.trim().slice(0, 60)
+    var pinOrder = Number(value.pinOrder)
+    if (isFinite(pinOrder) && pinOrder > 0) entry.pinOrder = pinOrder
+  }
   var meta = normalizeMeta(value.meta)
   if (meta) entry.meta = meta
   return entry
@@ -120,7 +125,11 @@ function mergeRepeat(entry, older, reused) {
   } else {
     entry.copyCount = (older.copyCount || 1) + 1
   }
-  if (older.pinned) entry.pinned = true
+  if (older.pinned) {
+    entry.pinned = true
+    if (older.pinName) entry.pinName = older.pinName
+    if (older.pinOrder) entry.pinOrder = older.pinOrder
+  }
   // Drop failed previews so a repeat copy retries.
   if (!entry.meta && older.meta && !older.meta.failed) entry.meta = older.meta
   return entry
@@ -390,7 +399,38 @@ function searchIndex(history) {
     text[i] = searchableText(entry).toLowerCase()
     kinds[i] = entryKind(entry)
   }
-  return { text: text, kinds: kinds }
+  return { text: text, kinds: kinds, splits: sharedOpenings(values, kinds) }
+}
+
+function flat(text) {
+  return String(text || "").replace(/\s+/g, " ").trim()
+}
+
+// Where a text starts like another one, the position at which it parts from its closest twin.
+function sharedOpenings(values, kinds) {
+  var groups = new Map()
+  for (var i = 0; i < values.length; i++) {
+    if (kinds[i] !== "text" || values[i].pinned) continue
+    var head = flat(values[i].text.slice(0, 600))
+    if (head.length < 24) continue
+    var key = head.slice(0, 24)
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push({ index: i, head: head })
+  }
+  var splits = {}
+  groups.forEach(function(group) {
+    if (group.length < 2) return
+    group.sort(function(a, b) { return a.head < b.head ? -1 : a.head > b.head ? 1 : 0 })
+    for (var j = 1; j < group.length; j++) {
+      var a = group[j - 1], b = group[j], at = 0
+      if (a.head === b.head) continue
+      while (at < a.head.length && a.head[at] === b.head[at]) at++
+      at = b.head.lastIndexOf(" ", at) + 1
+      splits[a.index] = Math.max(splits[a.index] || 0, at)
+      splits[b.index] = Math.max(splits[b.index] || 0, at)
+    }
+  })
+  return splits
 }
 
 function matchesFilter(entry, kind, filter) {
@@ -409,63 +449,143 @@ function hostOf(url) {
   return match ? match[1].replace(/^www\./, "") : ""
 }
 
-function rowSubtitle(entry, kind, now) {
-  var parts = []
-  var meta = entry.meta || {}
-  if (kind === "link") parts.push(meta.site || meta.host || hostOf(linkUrl(entry)))
-  if (entry.app) parts.push(appName(entry.app))
-  if (entry.copiedAt) parts.push(formatTime(entry.copiedAt, now))
-  return parts.join(" · ")
+var realWord = /^["'(\[“‘]?[A-Za-zÀ-ÿ]{2,}[A-Za-zÀ-ÿ'’-]*[.,:;!?)\]"'”’]*$/
+
+// OCR of a screenshot often opens with misread icons; start at the first run of real words.
+function ocrTitle(ocr) {
+  var words = flat(ocr).split(" ")
+  for (var need = 4; need >= 2; need--) {
+    for (var i = 0; i + need <= words.length; i++) {
+      if (!realWord.test(words[i])) continue
+      var hits = 0
+      for (var j = i; j < Math.min(words.length, i + need + 1); j++) if (realWord.test(words[j])) hits++
+      if (hits < need) continue
+      return words.slice(i, i + 60).filter(function(word) { return /[A-Za-zÀ-ÿ0-9]/.test(word) }).join(" ")
+    }
+  }
+  return ""
 }
 
-function rowFor(entry, kind, index, now) {
+function titleOf(entry, kind) {
+  if (kind === "image") return ocrTitle(entry.meta && entry.meta.ocr) || imagePreviewText(entry)
+  return flat(previewText(entry))
+}
+
+function defaultPinName(entry) {
+  return titleOf(cappedEntry(entry), entryKind(entry)).split(" ").slice(0, 3).join(" ").slice(0, 24)
+}
+
+function pinIndexes(history) {
+  var pins = []
+  for (var i = 0; i < history.length; i++) if (history[i].pinned) pins.push(i)
+  return pins.sort(function(a, b) { return (history[a].pinOrder || 1e9) - (history[b].pinOrder || 1e9) || a - b })
+}
+
+// Pins live in their own tab; elsewhere they only appear, first, when a search matches them.
+function matchIndexes(history, query, search, filter) {
+  var needle = String(query || "").trim().toLowerCase()
+  function matches(i) {
+    if (!matchesFilter(history[i], search.kinds[i], filter)) return false
+    return !needle || search.text[i].indexOf(needle) >= 0 || (history[i].pinName || "").toLowerCase().indexOf(needle) >= 0
+  }
+  var found = filter === "pinned" || needle ? pinIndexes(history).filter(matches) : []
+  if (filter === "pinned") return found
+  for (var i = 0; i < history.length; i++) if (!history[i].pinned && matches(i)) found.push(i)
+  return found
+}
+
+var recentMs = 10 * 60000
+
+function dayStart(ms) {
+  var date = new Date(ms)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+}
+
+function groupOf(entry, filter, now) {
+  if (entry.pinned) return filter === "pinned" ? "" : "Pinned"
+  var at = entry.copiedAt || 0
+  if (!at) return "Undated"
+  if (now - at < recentMs) return "Last 10 minutes"
+  var today = dayStart(now)
+  if (at >= today) return "Earlier today"
+  if (at >= dayStart(today - 1)) return "Yesterday"
+  var date = new Date(at)
+  var label = dayNames[date.getDay()] + ", " + monthNames[date.getMonth()] + " " + date.getDate()
+  return date.getFullYear() === new Date(now).getFullYear() ? label : label + ", " + date.getFullYear()
+}
+
+function rowTime(entry, now) {
+  if (!entry.copiedAt) return ""
+  var minutes = Math.floor((now - entry.copiedAt) / 60000)
+  if (minutes < 1) return "now"
+  if (minutes < 60) return minutes + "m"
+  var date = new Date(entry.copiedAt)
+  return pad2(date.getHours()) + ":" + pad2(date.getMinutes())
+}
+
+// size: "big" for the last few minutes, "slim" for older entries, "mid" while searching, "pin" for pins.
+function rowFor(history, index, previous, search, query, filter, now) {
+  var entry = cappedEntry(history[index])
+  var kind = search.kinds[index]
+  var meta = entry.meta || {}
+  var needle = String(query || "").trim().toLowerCase()
   var paths = filePaths(entry)
   var isImage = entry.type === "image"
-  var meta = entry.meta || {}
-  var previewPath = isImage ? String(entry.path || "")
-    : kind === "file" && paths.length === 1 && isImagePath(paths[0]) ? paths[0]
-    : ""
+  var group = groupOf(entry, filter, now)
+  var size = entry.pinned ? "pin" : needle ? "mid" : group === "Last 10 minutes" ? "big" : "slim"
+
+  var title = titleOf(entry, kind)
+  var lead = ""
+  var hitAt = -1
+  if (needle) {
+    hitAt = title.toLowerCase().indexOf(needle)
+    if (hitAt < 0) {
+      // Matched deeper than the title: show the passage that matched.
+      var body = flat(isImage ? meta.ocr : kind === "link" ? (meta.description || "") + " " + entry.text : entry.text)
+      hitAt = body.toLowerCase().indexOf(needle)
+      if (hitAt >= 0) title = body
+    }
+    if (hitAt > 60) {
+      var from = title.lastIndexOf(" ", hitAt - 24) + 1
+      title = "… " + title.slice(from)
+      hitAt = hitAt - from + 2
+    }
+  } else if (!entry.pinned && search.splits[index]) {
+    var split = search.splits[index]
+    lead = title.slice(0, split)
+    title = title.slice(split)
+    // Leave the part that differs on screen: one line for slim rows, more for big ones.
+    var room = size === "slim" ? Math.max(12, 46 - Math.min(30, title.length)) : 64
+    if (lead.length > room) lead = lead.slice(0, room - 2).trim() + "… "
+  }
+
+  var time = entry.pinned ? "" : rowTime(entry, now)
+  if (time && previous >= 0 && !history[previous].pinned && groupOf(history[previous], filter, now) === group && rowTime(history[previous], now) === time) time = ""
+
   return {
-    entryType: kind === "file" ? "file" : entry.type,
     kind: kind,
-    fullText: isImage ? "" : fullText(entry),
-    previewText: previewText(entry),
-    subtitle: rowSubtitle(entry, kind, now),
-    previewImage: previewPath,
-    icon: kind === "link" ? String(meta.favicon || "") : "",
+    group: group,
+    size: size,
+    time: time,
+    lead: lead,
+    title: title.slice(0, 400),
+    hitAt: hitAt < 400 ? hitAt : -1,
+    note: kind === "link" ? String(meta.site || meta.host || hostOf(linkUrl(entry))) : "",
+    image: isImage ? String(entry.path || "") : kind === "file" && paths.length === 1 && isImagePath(paths[0]) ? paths[0] : "",
+    aspect: meta.width && meta.height ? meta.width / meta.height : 1.6,
+    favicon: kind === "link" ? String(meta.favicon || "") : "",
     swatch: kind === "color" ? colorValue(entry) : "",
     pinned: entry.pinned === true,
-    path: isImage ? String(entry.path || "") : (paths.length === 1 ? paths[0] : ""),
-    mime: isImage ? String(entry.mime || "image/png") : "text/plain",
-    index: index
+    pinName: entry.pinned ? entry.pinName || defaultPinName(entry) : "",
+    historyIndex: index
   }
-}
-
-function displayRows(history, query, limit, search, filter, now) {
-  var values = Array.isArray(history) ? history : []
-  var needle = String(query || "").trim().toLowerCase()
-  var max = limitOf(limit, 50)
-  if (max === 0) return []
-
-  var pinned = []
-  var rest = []
-  // Pinned entries can sit anywhere; scan to end without calling rowFor past max.
-  for (var i = 0; i < values.length; i++) {
-    var entry = values[i]
-    if (!entry.pinned && rest.length >= max) continue
-    if (!matchesFilter(entry, search.kinds[i], filter)) continue
-    if (needle && search.text[i].indexOf(needle) < 0) continue
-    var row = rowFor(cappedEntry(entry), search.kinds[i], i, now)
-    if (row.pinned) pinned.push(row)
-    else rest.push(row)
-  }
-  return pinned.concat(rest).slice(0, max)
 }
 
 function pad2(value) {
   return value < 10 ? "0" + value : String(value)
 }
 
+var dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 var monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 function formatTime(ms, now) {
@@ -488,42 +608,28 @@ function formatBytes(bytes) {
   return (bytes / 1024 / 1024).toFixed(1) + " MB"
 }
 
-var kindLabels = { text: "Text", link: "Link", image: "Image", file: "File", color: "Color" }
-
-function detailFields(entry, now) {
-  if (!entry) return []
+// One line under the preview: where it came from, when, and how big it is.
+function summary(entry, now) {
+  if (!entry) return ""
   var kind = entryKind(entry)
   var meta = entry.meta || {}
-  var fields = [{ label: "Content type", value: meta.kind === "video" ? "Video" : kindLabels[kind] }]
-  function add(label, value) { if (value) fields.push({ label: label, value: String(value) }) }
-
-  if (entry.app) add("Source", appName(entry.app))
-  if (kind === "link") {
-    add("Title", meta.title)
-    add(meta.kind === "video" ? "Channel" : "Author", meta.author)
-    add("Site", meta.site || meta.host)
-    add("URL", linkUrl(entry))
-  } else if (kind === "image") {
-    if (meta.width) add("Dimensions", meta.width + " × " + meta.height)
-    add("Image size", formatBytes(meta.bytes))
-    add("Format", String(entry.mime || "").replace("image/", "").toUpperCase())
+  var parts = []
+  if (entry.app) parts.push(appName(entry.app))
+  if (entry.copiedAt) parts.push(formatTime(entry.copiedAt, now))
+  if (kind === "image") {
+    if (meta.width) parts.push(meta.width + " × " + meta.height)
+    if (meta.bytes) parts.push(formatBytes(meta.bytes))
   } else if (kind === "file") {
     var paths = filePaths(entry)
-    add("Files", paths.length)
-    if (paths.length === 1) add("Path", paths[0])
-  } else {
-    var text = String(entry.text || "")
-    add("Characters", text.length)
-    add("Words", (text.trim().match(/\S+/g) || []).length)
-    if (text.indexOf("\n") >= 0) add("Lines", text.split("\n").length)
+    parts.push(paths.length === 1 ? paths[0] : paths.length + " files")
+  } else if (kind === "link") {
+    if (meta.author) parts.push(meta.author)
+  } else if (kind === "text") {
+    var words = (entry.text.match(/\S+/g) || []).length
+    parts.push(words + (words === 1 ? " word" : " words"))
   }
-
-  add("Times copied", entry.copyCount)
-  var first = entry.firstCopiedAt
-  if (first && first !== entry.copiedAt) add("First copied", formatTime(first, now))
-  add(first ? "Last copied" : "Copied", entry.copiedAt ? formatTime(entry.copiedAt, now) : entry.capturedAt)
-  if (entry.pinned) add("Pinned", "Yes")
-  return fields
+  if (entry.copyCount) parts.push("copied " + entry.copyCount + " times")
+  return parts.join(" · ")
 }
 
 if (typeof module !== "undefined") {
@@ -551,12 +657,16 @@ if (typeof module !== "undefined") {
     colorValue: colorValue,
     entryKind: entryKind,
     autoFetchable: autoFetchable,
-    displayRows: displayRows,
-    detailFields: detailFields,
+    ocrTitle: ocrTitle,
+    defaultPinName: defaultPinName,
+    pinIndexes: pinIndexes,
+    matchIndexes: matchIndexes,
+    groupOf: groupOf,
+    rowFor: rowFor,
+    summary: summary,
     formatTime: formatTime,
     filterKinds: filterKinds,
     filterLabels: filterLabels,
-    appName: appName,
-    rowSubtitle: rowSubtitle
+    appName: appName
   }
 }

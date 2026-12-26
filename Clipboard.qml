@@ -26,6 +26,20 @@ Item {
   property int activeHistoryIndex: -1
   property double now: Date.now()
 
+  // History indexes of every matching entry; displayModel holds the rows loaded so far.
+  property var matches: []
+  readonly property int pageSize: 80
+
+  // Names of the pins show in the footer while Ctrl is down.
+  property bool ctrlHeld: false
+  readonly property var pins: root.opened ? ClipboardHistory.pinIndexes(root.history) : []
+
+  // Pin being renamed, by dedup key. Typing replaces the name until editFresh clears.
+  property string editKey: ""
+  property int editHistoryIndex: -1
+  property string editName: ""
+  property bool editFresh: false
+
   // Marks picker-triggered copies so the watcher treats them as reuse, not new copies.
   property string reuseKey: ""
   property double reuseUntil: 0
@@ -46,38 +60,45 @@ Item {
   property color border: Commons.Color.menu.border
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
   property color scrim: Commons.Color.menu.scrim
-  property color selectedBackground: Commons.Color.menu.selectedBackground
-  property color selectedText: Commons.Color.menu.selectedText
+  readonly property color selectedFill: root.mix(0.14)
+  readonly property color line: root.mix(0.14)
+  readonly property color soft: root.mix(0.76)
+  readonly property color dim: root.mix(0.58)
   property color accent: Commons.Color.accent
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
-  property int contentMargin: Style.spacing.panelPadding
-  property int headerHeight: Math.max(Style.space(34), Style.font.title + Style.spacing.controlPaddingY * 2)
-  property int tabHeight: Math.max(Style.space(26), Style.font.caption + Style.spacing.controlPaddingY * 2)
-  property int footerHeight: Style.font.caption + Style.space(6)
-  property int contentSpacing: Style.spacing.md
-  property int cardWidth: Math.min(Style.space(1000), panel.width - Style.gapsOut * 2)
-  property int cardHeight: Math.min(Style.space(640), panel.height - Style.gapsOut * 2)
-  property int rowHeight: Math.max(Style.space(50), Style.font.body + Style.font.caption + Style.spacing.rowPaddingX * 2)
+  readonly property int textSize: Style.font.subtitle
+  readonly property int smallSize: Style.font.bodySmall
+  readonly property int margin: Style.space(20)
+  readonly property int gutter: Style.space(36)
+  readonly property int cardWidth: Math.min(Style.space(1080), panel.width - Style.gapsOut * 2)
+  readonly property int cardHeight: Math.min(Style.space(700), panel.height - Style.gapsOut * 2)
   property int historyLimit: 5000
 
-  readonly property var kindIcons: ({ text: "", link: "", image: "", file: "", color: "" })
+  // Theme text over theme background, so every step stays legible in any theme.
+  function mix(amount) {
+    var a = root.background, b = root.foreground
+    return Qt.rgba(a.r + (b.r - a.r) * amount, a.g + (b.g - a.g) * amount, a.b + (b.b - a.b) * amount, 1)
+  }
 
   function open(payloadJson) {
+    if (metaSaveTimer.running) {
+      metaSaveTimer.stop()
+      root.saveHistory()
+    }
     root.opened = true
-    root.now = Date.now()
     root.filterText = ""
     root.kindFilter = "all"
-    root.selectedIndex = 0
-    root.cursorActive = true
-    root.disarmPointer()
-    root.rebuildDisplay(-1)
+    root.ctrlHeld = false
+    root.editKey = ""
+    root.showFromTop()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
   function close() {
     root.cancelClearHistory()
     root.searchCache = null
+    root.editKey = ""
     root.opened = false
   }
 
@@ -121,6 +142,8 @@ Item {
   }
 
   function saveHistory() {
+    // A full save covers a pending metadata-only one.
+    metaSaveTimer.stop()
     root.writeHistory(JSON.stringify(root.history) + "\n")
   }
 
@@ -205,8 +228,9 @@ Item {
         if (!(meta.failed && entry.meta && !entry.meta.failed)) entry.meta = ClipboardHistory.normalizeMeta(meta)
         return entry
       }))
-      root.saveHistory()
-      if (root.opened) root.rebuildDisplay(root.activeHistoryIndex)
+      // Debounce metadata-only writes so a copy + preview doesn't rewrite the full history twice.
+      metaSaveTimer.restart()
+      if (root.opened) root.refreshRow(index)
     }
     Qt.callLater(root.runNextMeta)
   }
@@ -217,16 +241,86 @@ Item {
     root.queueMeta(root.activeEntry, true)
   }
 
-  function togglePin(index) {
-    if (index < 0 || index >= displayModel.count) return
-    var historyIndex = displayModel.get(index).historyIndex
-    root.setHistory(ClipboardHistory.updateEntryAt(root.history, historyIndex, function(entry) {
-      if (entry.pinned) delete entry.pinned
-      else entry.pinned = true
-      return entry
+  function changeEntry(index, change) {
+    root.setHistory(ClipboardHistory.updateEntryAt(root.history, index, function(entry) {
+      change(entry)
+      return ClipboardHistory.normalizeEntry(entry)
     }))
+  }
+
+  // Pinning moves to the Pinned tab and asks for a name; unpinning puts the entry back in time order.
+  function togglePin() {
+    var entry = root.activeEntry
+    var index = root.activeHistoryIndex
+    if (!entry) return
+    if (entry.pinned) {
+      root.changeEntry(index, function(copy) { delete copy.pinned; delete copy.pinName; delete copy.pinOrder })
+      root.saveHistory()
+      root.rebuildDisplay(-1)
+      return
+    }
+    root.numberPins()
+    var order = root.pins.length + 1
+    root.changeEntry(index, function(copy) {
+      copy.pinned = true
+      copy.pinName = ClipboardHistory.defaultPinName(copy)
+      copy.pinOrder = order
+    })
     root.saveHistory()
-    root.rebuildDisplay(historyIndex)
+    root.filterText = ""
+    root.kindFilter = "pinned"
+    root.rebuildDisplay(index)
+    root.startRename()
+  }
+
+  function numberPins() {
+    var order = root.pins
+    for (var i = 0; i < order.length; i++) {
+      if (root.history[order[i]].pinOrder === i + 1) continue
+      root.changeEntry(order[i], function(copy) { copy.pinOrder = i + 1 })
+    }
+  }
+
+  function movePin(delta) {
+    var target = root.selectedIndex + delta
+    if (root.kindFilter !== "pinned" || root.filterText || target < 0 || target >= root.matches.length) return
+    var moved = root.activeHistoryIndex
+    var other = root.matches[target]
+    root.numberPins()
+    var from = root.history[moved].pinOrder
+    var to = root.history[other].pinOrder
+    root.changeEntry(moved, function(copy) { copy.pinOrder = to })
+    root.changeEntry(other, function(copy) { copy.pinOrder = from })
+    root.saveHistory()
+    root.rebuildDisplay(moved)
+  }
+
+  function startRename() {
+    if (!root.activeEntry || !root.activeEntry.pinned) return
+    root.editName = root.activeEntry.pinName || ClipboardHistory.defaultPinName(root.activeEntry)
+    root.editFresh = true
+    root.editHistoryIndex = root.activeHistoryIndex
+    root.editKey = ClipboardHistory.dedupKey(root.activeEntry)
+  }
+
+  function handleRenameKey(event) {
+    if (event.key === Qt.Key_Escape) {
+      root.editKey = ""
+    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+      var name = root.editName.trim()
+      var index = root.editHistoryIndex
+      root.editKey = ""
+      if (!name || index < 0) return
+      root.changeEntry(index, function(copy) { copy.pinName = name })
+      root.saveHistory()
+      root.refreshRow(index)
+    } else if (Util.editsFilter(event, root.editName)) {
+      root.editName = root.editFresh ? "" : Util.editedFilter(event, root.editName)
+      root.editFresh = false
+    } else if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
+      root.editName = ((root.editFresh ? "" : root.editName) + event.text).slice(0, 60)
+      root.editFresh = false
+    }
   }
 
   function requestClearHistory() {
@@ -247,112 +341,133 @@ Item {
     root.setHistory(kept.length > 0 ? kept : ClipboardHistory.clearHistory())
     root.historyKeys = ClipboardHistory.keySet(root.history)
     root.saveHistory()
-    root.selectedIndex = 0
-    root.cursorActive = false
-    root.disarmPointer()
     root.clearConfirmOpen = false
-    root.rebuildDisplay(-1)
+    root.showFromTop()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
-  function removeDisplayIndex(index) {
-    if (index < 0 || index >= displayModel.count) return
-
-    var row = displayModel.get(index)
-    var result = ClipboardHistory.removeEntryAt(root.history, row.historyIndex, root.historyKeys)
+  function removeSelected() {
+    if (root.activeHistoryIndex < 0) return
+    var result = ClipboardHistory.removeEntryAt(root.history, root.activeHistoryIndex, root.historyKeys)
     root.setHistory(result.history)
     root.saveHistory()
     root.deleteImages(result.dropped)
-
-    if (displayModel.count <= 1) {
-      root.selectedIndex = 0
-      root.cursorActive = false
-    } else if (root.selectedIndex >= displayModel.count - 1) {
-      root.selectedIndex = displayModel.count - 2
-    }
-
     root.disarmPointer()
     root.rebuildDisplay(-1)
+  }
+
+  function findMatches() {
+    root.now = Date.now()
+    if (!root.searchCache) root.searchCache = ClipboardHistory.searchIndex(root.history)
+    root.matches = ClipboardHistory.matchIndexes(root.history, root.filterText, root.searchCache, root.kindFilter)
+  }
+
+  // Ctrl+V already pastes the newest copy, so the cursor starts on the one before it.
+  function showFromTop() {
+    root.findMatches()
+    var newestFirst = root.kindFilter === "all" && !root.filterText && root.matches.length > 1 && root.matches[0] === 0
+    root.cursorActive = true
+    root.disarmPointer()
+    root.selectedIndex = newestFirst ? 1 : 0
+    root.reloadRows()
   }
 
   // keepHistoryIndex preserves cursor across pin/copy shifts.
   function rebuildDisplay(keepHistoryIndex) {
-    if (!root.searchCache) root.searchCache = ClipboardHistory.searchIndex(root.history)
-    var rows = ClipboardHistory.displayRows(root.history, root.filterText, 50, root.searchCache, root.kindFilter, root.now)
+    root.findMatches()
+    if (root.editKey) root.editHistoryIndex = ClipboardHistory.indexOfKey(root.history, root.editKey)
+    var kept = keepHistoryIndex >= 0 ? root.matches.indexOf(keepHistoryIndex) : -1
+    root.selectedIndex = Math.max(0, Math.min(kept >= 0 ? kept : root.selectedIndex, root.matches.length - 1))
+    root.reloadRows()
+  }
 
+  function reloadRows() {
     displayModel.clear()
-    for (var i = 0; i < rows.length; i++) {
-      var row = rows[i]
-      if (keepHistoryIndex >= 0 && row.index === keepHistoryIndex) root.selectedIndex = i
-      displayModel.append({
-        entryType: row.entryType,
-        kind: row.kind,
-        fullText: row.fullText,
-        previewText: row.previewText,
-        subtitle: row.subtitle,
-        previewImage: row.previewImage ? Util.fileUrl(row.previewImage) : "",
-        icon: row.icon ? Util.fileUrl(row.icon) : "",
-        swatch: row.swatch,
-        pinned: row.pinned,
-        path: row.path,
-        mime: row.mime,
-        historyIndex: row.index
-      })
-    }
-
-    if (displayModel.count === 0) selectedIndex = 0
-    else if (selectedIndex >= displayModel.count) selectedIndex = displayModel.count - 1
-    else if (selectedIndex < 0) selectedIndex = 0
     root.updateActive()
+    root.loadRows(root.pageSize)
+    root.showSelected()
+  }
 
-    Qt.callLater(function() {
-      if (displayModel.count > 0) resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
-    })
+  function rowAt(i) {
+    if (!root.searchCache) root.searchCache = ClipboardHistory.searchIndex(root.history)
+    var row = ClipboardHistory.rowFor(root.history, root.matches[i], i > 0 ? root.matches[i - 1] : -1, root.searchCache, root.filterText, root.kindFilter, root.now)
+    row.image = row.image ? Util.fileUrl(row.image) : ""
+    row.favicon = row.favicon ? Util.fileUrl(row.favicon) : ""
+    return row
+  }
+
+  function loadRows(count) {
+    var rows = []
+    for (var i = displayModel.count; i < Math.min(count, root.matches.length); i++) rows.push(root.rowAt(i))
+    if (rows.length > 0) displayModel.append(rows)
+  }
+
+  function refreshRow(historyIndex) {
+    var i = root.matches.indexOf(historyIndex)
+    if (i >= 0 && i < displayModel.count) displayModel.set(i, root.rowAt(i))
+    root.updateActive()
   }
 
   function updateActive() {
-    var valid = displayModel.count > 0 && root.selectedIndex >= 0 && root.selectedIndex < displayModel.count
-    root.activeHistoryIndex = valid ? displayModel.get(root.selectedIndex).historyIndex : -1
+    var valid = root.selectedIndex >= 0 && root.selectedIndex < root.matches.length
+    root.activeHistoryIndex = valid ? root.matches[root.selectedIndex] : -1
     root.activeEntry = valid ? root.history[root.activeHistoryIndex] : null
     if (root.activeEntry && !root.activeEntry.meta) metaDelay.restart()
   }
 
   onSelectedIndexChanged: root.updateActive()
 
-  function select(delta) {
-    if (displayModel.count === 0) return
-    root.disarmPointer()
-    if (!cursorActive) {
-      cursorActive = true
-      selectedIndex = delta < 0 ? displayModel.count - 1 : 0
-    } else {
-      selectedIndex = (selectedIndex + delta + displayModel.count) % displayModel.count
+  function showSelected() {
+    root.loadRows(root.selectedIndex + root.pageSize / 2)
+    resultList.forceLayout()
+    if (root.selectedIndex < 2) {
+      resultList.positionViewAtBeginning()
+      return
     }
-    resultList.positionViewAtIndex(selectedIndex, ListView.Contain)
+    resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+    // The day heading floats over the list; keep the row clear of it.
+    var item = resultList.itemAtIndex(root.selectedIndex)
+    if (item && item.y - resultList.headingHeight < resultList.contentY) resultList.contentY = Math.max(resultList.originY, item.y - resultList.headingHeight)
+  }
+
+  function select(delta) {
+    root.selectAbsolute(root.cursorActive ? root.selectedIndex + delta : 0)
   }
 
   function selectAbsolute(index) {
-    if (displayModel.count === 0) return
+    if (root.matches.length === 0) return
     root.disarmPointer()
     root.cursorActive = true
-    root.selectedIndex = Math.max(0, Math.min(index, displayModel.count - 1))
-    resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+    root.selectedIndex = Math.max(0, Math.min(index, root.matches.length - 1))
+    root.showSelected()
+  }
+
+  function jumpDay(delta) {
+    function group(i) { return ClipboardHistory.groupOf(root.history[root.matches[i]], root.kindFilter, root.now) }
+    var i = root.selectedIndex
+    if (root.matches.length === 0) return
+    if (delta > 0) {
+      while (i < root.matches.length - 1 && group(i) === group(root.selectedIndex)) i++
+    } else {
+      if (i > 0) i--
+      while (i > 0 && group(i - 1) === group(i)) i--
+    }
+    root.selectAbsolute(i)
+    if (root.selectedIndex < 2) return
+    resultList.positionViewAtIndex(root.selectedIndex, ListView.Beginning)
+    var item = resultList.itemAtIndex(root.selectedIndex)
+    if (item) resultList.contentY = Math.max(resultList.originY, item.y - resultList.headingHeight)
   }
 
   function setFilter(nextFilter) {
     root.filterText = nextFilter
-    root.selectedIndex = 0
-    root.cursorActive = true
-    root.disarmPointer()
-    root.rebuildDisplay(-1)
+    root.showFromTop()
   }
 
   function setKindFilter(kind) {
     root.kindFilter = kind
-    root.selectedIndex = 0
-    root.cursorActive = true
-    root.disarmPointer()
-    root.rebuildDisplay(-1)
+    root.editKey = ""
+    root.showFromTop()
   }
 
   function cycleKindFilter(delta) {
@@ -371,56 +486,26 @@ Item {
     root.selectedIndex = index
   }
 
-  function activateIndex(index) {
-    if (index < 0 || index >= displayModel.count) return
-    var row = displayModel.get(index)
-    root.applySelected(row)
-  }
-
-  function copyIndex(index) {
-    if (index < 0 || index >= displayModel.count) return
-    var row = displayModel.get(index)
-    root.copySelected(row)
-  }
-
-  function openIndex(index) {
-    if (index < 0 || index >= displayModel.count) return
-    var row = displayModel.get(index)
-    root.openSelected(row)
-  }
-
-  function markReuse(row) {
-    var entry = root.history[row.historyIndex]
-    root.reuseKey = entry ? ClipboardHistory.dedupKey(entry) : ""
+  function markReuse(entry) {
+    root.reuseKey = ClipboardHistory.dedupKey(entry)
     root.reuseUntil = Date.now() + 3000
   }
 
-  function applySelected(row) {
-    if (!row) return
-    root.opened = false
-    root.markReuse(row)
-    if (row.entryType === "image") {
-      Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-paste-file", row.mime, row.path])
-    } else if (row.fullText) {
-      Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-paste-text", "--shift-insert", "--history-index", String(row.historyIndex)])
-    }
+  function paste(historyIndex, copyOnly) {
+    var entry = root.history[historyIndex]
+    if (!entry) return
+    root.close()
+    root.markReuse(entry)
+    if (entry.type === "image")
+      Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-paste-file"].concat(copyOnly ? ["--copy-only"] : [], [entry.mime, entry.path]))
+    else
+      Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-paste-text", copyOnly ? "--copy-only" : "--shift-insert", "--history-index", String(historyIndex)])
   }
 
-  function copySelected(row) {
-    if (!row) return
-    root.opened = false
-    root.markReuse(row)
-    if (row.entryType === "image") {
-      Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-paste-file", "--copy-only", row.mime, row.path])
-    } else if (row.fullText) {
-      Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-paste-text", "--copy-only", "--history-index", String(row.historyIndex)])
-    }
-  }
-
-  function openSelected(row) {
-    if (!row) return
-    root.opened = false
-    Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", String(row.historyIndex)])
+  function openExternally(historyIndex) {
+    if (historyIndex < 0) return
+    root.close()
+    Quickshell.execDetached([root.omarchyPath + "/bin/omarchy-clipboard-open", "--history-index", String(historyIndex)])
   }
 
   Component.onCompleted: initProc.running = true
@@ -449,6 +534,13 @@ Item {
     interval: 300
     repeat: false
     onTriggered: root.queueMeta(root.activeEntry, false)
+  }
+
+  Timer {
+    id: metaSaveTimer
+    interval: 1000
+    repeat: false
+    onTriggered: root.saveHistory()
   }
 
   Process {
@@ -532,7 +624,6 @@ Item {
       anchors.centerIn: parent
       color: root.background
       borderSpec: root.borderSpec
-      padding: root.contentMargin
 
       MouseArea { anchors.fill: parent; onClicked: {} }
 
@@ -549,20 +640,36 @@ Item {
             return
           }
 
+          if (event.key === Qt.Key_Control) root.ctrlHeld = true
+          if (root.editKey) {
+            root.handleRenameKey(event)
+            event.accepted = true
+            return
+          }
+
+          var alt = event.modifiers & Qt.AltModifier
+          var shift = event.modifiers & Qt.ShiftModifier
           var ctrl = (event.modifiers & Qt.ControlModifier) && !(event.modifiers & (Qt.AltModifier | Qt.MetaModifier))
           if (event.key === Qt.Key_Escape) {
             if (root.filterText) root.setFilter("")
             else if (root.kindFilter !== "all") root.setKindFilter("all")
             else root.close()
             event.accepted = true
-          } else if (event.key === Qt.Key_Tab) {
+          } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Right) {
             root.cycleKindFilter(1)
             event.accepted = true
-          } else if (event.key === Qt.Key_Backtab) {
+          } else if (event.key === Qt.Key_Backtab || event.key === Qt.Key_Left) {
             root.cycleKindFilter(-1)
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_P) {
-            root.togglePin(root.selectedIndex)
+            root.togglePin()
+            event.accepted = true
+          } else if (ctrl && event.key === Qt.Key_E) {
+            root.startRename()
+            event.accepted = true
+          } else if (ctrl && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
+            var slot = event.key - Qt.Key_1
+            if (slot < root.pins.length) root.paste(root.pins[slot], false)
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_R) {
             root.refreshActiveMeta()
@@ -572,36 +679,44 @@ Item {
             event.accepted = true
           } else if (event.key === Qt.Key_Delete) {
             if (event.modifiers & Qt.ShiftModifier) root.requestClearHistory()
-            else root.removeDisplayIndex(root.selectedIndex)
+            else root.removeSelected()
             event.accepted = true
           } else if (event.key === Qt.Key_Up) {
-            root.select(-1)
+            if (alt) root.movePin(-1)
+            else if (ctrl) root.jumpDay(-1)
+            else if (shift) reader.scroll(-1)
+            else root.select(-1)
             event.accepted = true
           } else if (event.key === Qt.Key_Down) {
-            root.select(1)
+            if (alt) root.movePin(1)
+            else if (ctrl) root.jumpDay(1)
+            else if (shift) reader.scroll(1)
+            else root.select(1)
             event.accepted = true
           } else if (event.key === Qt.Key_PageUp) {
-            root.select(-6)
+            root.select(-8)
             event.accepted = true
           } else if (event.key === Qt.Key_PageDown) {
-            root.select(6)
+            root.select(8)
             event.accepted = true
           } else if (event.key === Qt.Key_Home) {
             root.selectAbsolute(0)
             event.accepted = true
           } else if (event.key === Qt.Key_End) {
-            root.selectAbsolute(displayModel.count - 1)
+            root.selectAbsolute(root.matches.length - 1)
             event.accepted = true
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            if (root.cursorActive && (event.modifiers & Qt.AltModifier)) root.openIndex(root.selectedIndex)
-            else if (root.cursorActive && (event.modifiers & Qt.ShiftModifier)) root.copyIndex(root.selectedIndex)
-            else if (root.cursorActive) root.activateIndex(root.selectedIndex)
-            else if (displayModel.count > 0) root.cursorActive = true
+            if (alt) root.openExternally(root.activeHistoryIndex)
+            else root.paste(root.activeHistoryIndex, !!shift)
             event.accepted = true
           } else if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
             root.setFilter(root.filterText + event.text)
             event.accepted = true
           }
+        }
+
+        Keys.onReleased: function(event) {
+          if (event.key === Qt.Key_Control) root.ctrlHeld = false
         }
 
         ConfirmDialog {
@@ -615,8 +730,8 @@ Item {
           background: root.background
           foreground: root.foreground
           scrim: root.scrim
-          selectedBackground: root.selectedBackground
-          selectedText: root.selectedText
+          selectedBackground: Commons.Color.menu.selectedBackground
+          selectedText: Commons.Color.menu.selectedText
           fontFamily: root.fontFamily
           cornerRadius: root.cornerRadius
           onCanceled: root.cancelClearHistory()
@@ -624,65 +739,105 @@ Item {
         }
       }
 
-      Column {
+      component Label: Text {
+        textFormat: Text.PlainText
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: root.textSize
+        elide: Text.ElideRight
+      }
+
+      component Caret: Rectangle {
+        width: Style.space(2)
+        height: Style.space(18)
+        color: root.accent
+      }
+
+      Item {
+        id: content
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
         anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
-        spacing: root.contentSpacing
 
         Item {
-          width: parent.width
-          height: root.headerHeight
+          id: searchLine
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: root.margin
+          anchors.topMargin: Style.space(16)
+          height: Style.space(26)
 
-          Text {
-            textFormat: Text.PlainText
-            anchors.left: parent.left
-            anchors.right: parent.right
+          Label {
+            id: searchText
             anchors.verticalCenter: parent.verticalCenter
-            text: root.filterText || "Search clipboard…"
-            color: root.foreground
-            opacity: root.filterText ? 1 : 0.58
-            font.family: root.fontFamily
+            width: Math.min(implicitWidth, parent.width - Style.space(4))
+            text: root.filterText
             font.pixelSize: Style.font.heading
-            elide: Text.ElideRight
+            elide: Text.ElideLeft
+          }
+
+          Caret {
+            id: searchCaret
+            anchors.left: searchText.right
+            anchors.leftMargin: root.filterText ? Style.space(1) : 0
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          Label {
+            anchors.left: searchCaret.right
+            anchors.leftMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            visible: !root.filterText
+            text: "Search clipboard"
+            color: root.dim
+            font.pixelSize: Style.font.heading
           }
         }
 
         Row {
           id: tabs
-          width: parent.width
-          height: root.tabHeight
-          spacing: Style.space(6)
+          anchors.left: parent.left
+          anchors.leftMargin: root.margin
+          anchors.top: searchLine.bottom
+          anchors.topMargin: Style.space(6)
+          height: Style.space(34)
+          spacing: Style.space(22)
 
           Repeater {
             model: ClipboardHistory.filterKinds
 
-            delegate: Rectangle {
+            delegate: Item {
               id: tab
               required property string modelData
               readonly property bool current: root.kindFilter === modelData
 
               height: tabs.height
-              width: tabLabel.implicitWidth + Style.space(20)
-              radius: height / 2
-              color: current ? root.selectedBackground : Util.alpha(root.foreground, tabMouse.containsMouse ? 0.08 : 0.04)
+              width: tabLabel.implicitWidth
 
-              Text {
+              Label {
                 id: tabLabel
-                textFormat: Text.PlainText
-                anchors.centerIn: parent
+                anchors.verticalCenter: parent.verticalCenter
                 text: ClipboardHistory.filterLabels[tab.modelData]
-                color: tab.current ? root.selectedText : root.foreground
-                opacity: tab.current ? 1 : 0.72
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                color: tab.current ? root.foreground : tabMouse.containsMouse ? root.soft : root.dim
+              }
+
+              Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Style.space(2)
+                visible: tab.current
+                color: root.accent
               }
 
               MouseArea {
                 id: tabMouse
                 anchors.fill: parent
+                anchors.leftMargin: -tabs.spacing / 2
+                anchors.rightMargin: -tabs.spacing / 2
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: root.setKindFilter(tab.modelData)
@@ -691,212 +846,288 @@ Item {
           }
         }
 
-        Item {
-          width: parent.width
-          height: parent.height - root.headerHeight - root.tabHeight - root.footerHeight - root.contentSpacing * 3
+        Rectangle {
+          id: topLine
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: tabs.bottom
+          height: 1
+          color: root.line
+        }
 
-          Row {
-            anchors.fill: parent
-            spacing: 0
+        ListView {
+          id: resultList
+          readonly property int headingHeight: root.kindFilter === "pinned" ? 0 : Style.space(32)
 
-            Item {
-              width: Math.round(parent.width * 0.46)
-              height: parent.height
-              clip: true
+          anchors.left: parent.left
+          anchors.top: topLine.bottom
+          anchors.bottom: bottomLine.top
+          width: Math.round(parent.width * 0.46)
+          model: displayModel
+          clip: true
+          topMargin: root.kindFilter === "pinned" ? Style.space(8) : 0
+          bottomMargin: Style.space(8)
+          boundsBehavior: Flickable.StopAtBounds
+          cacheBuffer: Math.max(0, height)
+          onContentYChanged: if (contentY + height > originY + contentHeight - height) root.loadRows(displayModel.count + root.pageSize)
 
-              ListView {
-                id: resultList
-                anchors.fill: parent
-                anchors.rightMargin: root.contentMargin
-                model: displayModel
-                clip: true
-                spacing: Style.space(4)
-                boundsBehavior: Flickable.StopAtBounds
+          section.property: "group"
+          section.labelPositioning: ViewSection.InlineLabels | ViewSection.CurrentLabelAtStart
+          section.delegate: Rectangle {
+            required property string section
+            z: 2
+            width: ListView.view.width
+            height: resultList.headingHeight
+            visible: height > 0
+            color: root.background
 
-                delegate: Rectangle {
-                  id: row
-                  required property int index
-                  required property string entryType
-                  required property string kind
-                  required property string previewText
-                  required property string subtitle
-                  required property string previewImage
-                  required property string icon
-                  required property string swatch
-                  required property bool pinned
+            Label {
+              anchors.left: parent.left
+              anchors.leftMargin: root.margin + root.gutter + Style.space(16)
+              anchors.verticalCenter: parent.verticalCenter
+              text: parent.section
+              color: root.soft
+              font.pixelSize: root.smallSize
+            }
+          }
 
-                  readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
-                  readonly property color textColor: hasCursor ? root.selectedText : root.foreground
+          delegate: Rectangle {
+            id: row
+            required property int index
+            required property string size
+            required property string time
+            required property string lead
+            required property string title
+            required property int hitAt
+            required property string note
+            required property string image
+            required property real aspect
+            required property string favicon
+            required property string swatch
+            required property bool pinned
+            required property string pinName
+            required property int historyIndex
 
-                  width: ListView.view.width
-                  height: root.rowHeight
-                  radius: root.cornerRadius
-                  color: hasCursor ? root.selectedBackground : "transparent"
+            readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
+            readonly property bool big: size === "big"
+            readonly property bool slim: size === "slim"
+            readonly property bool editing: root.editKey.length > 0 && historyIndex === root.editHistoryIndex
+            readonly property int pad: big ? Style.space(11) : slim ? Style.space(5) : Style.space(8)
+            readonly property bool hasVisual: !pinned && (image.length > 0 || swatch.length > 0 || favicon.length > 0)
 
-                  Item {
-                    id: leading
-                    anchors.left: parent.left
-                    anchors.leftMargin: Style.space(10)
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: row.height - Style.space(16)
-                    height: width
+            function escaped(text) {
+              return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+            }
 
-                    SizedImage {
-                      anchors.fill: parent
-                      visible: row.previewImage.length > 0
-                      url: row.previewImage
-                      crop: true
-                      asynchronous: true
-                      smooth: true
-                    }
+            function styledTitle() {
+              if (hitAt >= 0) {
+                var end = hitAt + root.filterText.trim().length
+                return escaped(title.slice(0, hitAt)) + "<font color=\"" + root.accent + "\"><u>" + escaped(title.slice(hitAt, end)) + "</u></font>" + escaped(title.slice(end))
+              }
+              return lead ? "<font color=\"" + root.dim + "\">" + escaped(lead) + "</font>" + escaped(title) : escaped(title)
+            }
 
-                    Rectangle {
-                      anchors.fill: parent
-                      anchors.margins: Style.space(4)
-                      visible: row.swatch.length > 0
-                      radius: Style.space(4)
-                      color: row.swatch || "transparent"
-                      border.width: 1
-                      border.color: Util.alpha(root.foreground, 0.25)
-                    }
+            width: ListView.view.width
+            height: Math.max(words.height, visual.height) + pad * 2
+            color: hasCursor ? root.selectedFill : "transparent"
 
-                    SizedImage {
-                      anchors.fill: parent
-                      anchors.margins: Style.space(6)
-                      visible: row.icon.length > 0
-                      url: row.icon
-                      asynchronous: true
-                      smooth: true
-                    }
+            Label {
+              id: gutterLabel
+              anchors.left: parent.left
+              anchors.leftMargin: root.margin
+              y: row.pad + (nameLine.visible ? nameLine.height : firstLine.height) / 2 - height / 2
+              width: root.gutter
+              horizontalAlignment: Text.AlignRight
+              text: row.pinned ? String(root.pins.indexOf(row.historyIndex) + 1) : row.time
+              color: row.pinned ? root.accent : root.dim
+              font.pixelSize: row.pinned ? root.textSize : root.smallSize
+            }
 
-                    Text {
-                      anchors.centerIn: parent
-                      visible: !row.previewImage && !row.swatch && !row.icon
-                      text: root.kindIcons[row.kind] || root.kindIcons.text
-                      color: row.textColor
-                      opacity: 0.6
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.title
-                    }
-                  }
+            FontMetrics {
+              id: firstLine
+              font: titleText.font
+            }
 
-                  Column {
-                    anchors.left: leading.right
-                    anchors.leftMargin: Style.space(10)
-                    anchors.right: pinGlyph.left
-                    anchors.rightMargin: Style.space(6)
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(2)
+            Column {
+              id: words
+              anchors.left: gutterLabel.right
+              anchors.leftMargin: Style.space(16)
+              anchors.right: visual.left
+              anchors.rightMargin: row.hasVisual ? Style.space(16) : 0
+              y: row.slim ? (row.height - height) / 2 : row.pad
+              spacing: Style.space(2)
 
-                    Text {
-                      textFormat: Text.PlainText
-                      width: parent.width
-                      text: row.previewText
-                      color: row.textColor
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      elide: Text.ElideRight
-                      wrapMode: Text.NoWrap
-                    }
+              Item {
+                id: nameLine
+                visible: row.pinned
+                width: parent.width
+                height: nameText.implicitHeight
 
-                    Text {
-                      textFormat: Text.PlainText
-                      width: parent.width
-                      visible: row.subtitle.length > 0
-                      text: row.subtitle
-                      color: row.textColor
-                      opacity: 0.55
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      elide: Text.ElideRight
-                      wrapMode: Text.NoWrap
-                    }
-                  }
-
-                  Text {
-                    id: pinGlyph
-                    anchors.right: parent.right
-                    anchors.rightMargin: Style.space(10)
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: row.pinned ? implicitWidth : 0
-                    visible: row.pinned
-                    text: ""
-                    color: row.hasCursor ? root.selectedText : root.accent
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-
-                  MouseArea {
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onPositionChanged: function(mouse) {
-                      root.selectFromPointer(row.index, row, mouse)
-                    }
-                    onClicked: {
-                      root.cursorActive = true
-                      root.selectedIndex = row.index
-                      root.activateIndex(row.index)
-                    }
-                  }
+                Rectangle {
+                  anchors.fill: nameText
+                  visible: row.editing && root.editFresh
+                  color: root.accent
                 }
+
+                Label {
+                  id: nameText
+                  width: Math.min(implicitWidth, parent.width - Style.space(4))
+                  text: row.editing ? root.editName : row.pinName
+                  color: row.editing && root.editFresh ? root.background : root.foreground
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                }
+
+                Caret {
+                  anchors.left: nameText.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: row.editing
+                }
+              }
+
+              Label {
+                id: titleText
+                width: parent.width
+                textFormat: Text.StyledText
+                text: row.styledTitle()
+                color: row.hasCursor || row.big ? root.foreground : root.soft
+                wrapMode: row.slim ? Text.NoWrap : Text.WrapAtWordBoundaryOrAnywhere
+                maximumLineCount: row.slim ? 1 : row.big ? 4 : 2
+                lineHeight: row.slim ? 1 : 1.12
+              }
+
+              Label {
+                width: parent.width
+                visible: row.note.length > 0 && !row.slim && !row.pinned
+                text: row.note
+                color: root.dim
+                font.pixelSize: root.smallSize
               }
             }
 
             Item {
-              id: detail
-              width: parent.width - Math.round(parent.width * 0.46)
-              height: parent.height
-              clip: true
+              id: visual
+              readonly property int boxWidth: row.big ? Style.space(176) : row.slim ? Style.space(32) : Style.space(72)
+              readonly property int boxHeight: row.big ? Math.round(Math.max(Style.space(40), Math.min(Style.space(110), boxWidth / row.aspect))) : row.slim ? Style.space(20) : Style.space(40)
 
-              readonly property var entry: root.activeEntry
-              readonly property var meta: entry && entry.meta ? entry.meta : ({})
-              readonly property string kind: entry ? ClipboardHistory.entryKind(entry) : ""
-              readonly property var fields: entry ? ClipboardHistory.detailFields(entry, root.now) : []
-              readonly property string imagePath: !entry ? ""
-                : kind === "image" ? String(entry.path || "")
-                : kind === "link" && meta.image ? String(meta.image)
-                : kind === "file" && ClipboardHistory.filePaths(entry).length === 1 && /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(ClipboardHistory.filePaths(entry)[0]) ? ClipboardHistory.filePaths(entry)[0]
-                : ""
-              readonly property bool waiting: kind === "link" && !entry.meta && root.metaQueue.length + (root.metaJobKey ? 1 : 0) > 0
-              readonly property bool manualOnly: kind === "link" && !entry.meta && !ClipboardHistory.autoFetchable(ClipboardHistory.linkUrl(entry))
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(16)
+              anchors.verticalCenter: row.slim ? parent.verticalCenter : undefined
+              y: row.pad
+              width: !row.hasVisual ? 0 : row.image ? boxWidth : row.favicon ? Style.space(18) : row.slim ? boxWidth : Style.space(40)
+              height: !row.hasVisual ? 0 : row.image ? boxHeight : row.favicon ? Style.space(18) : row.slim ? boxHeight : Style.space(40)
 
-              Rectangle {
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: Style.normalBorderWidth
-                color: Util.alpha(root.border, 0.28)
+              SizedImage {
+                anchors.fill: parent
+                visible: row.hasVisual && !row.swatch
+                url: !row.hasVisual ? "" : row.image || row.favicon
+                crop: row.image.length > 0
+                horizontalAlignment: Image.AlignLeft
+                verticalAlignment: Image.AlignTop
               }
 
+              Rectangle {
+                anchors.fill: parent
+                visible: row.swatch.length > 0
+                color: row.swatch || "transparent"
+                border.width: 1
+                border.color: Util.alpha(root.foreground, 0.2)
+              }
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onPositionChanged: function(mouse) { if (!root.editKey) root.selectFromPointer(row.index, row, mouse) }
+              onClicked: root.paste(row.historyIndex, false)
+            }
+          }
+        }
+
+        Rectangle {
+          id: divider
+          anchors.left: resultList.right
+          anchors.top: topLine.bottom
+          anchors.bottom: bottomLine.top
+          width: 1
+          color: root.line
+        }
+
+        Item {
+          id: detail
+          readonly property var entry: root.activeEntry
+          readonly property var meta: entry && entry.meta ? entry.meta : ({})
+          readonly property string kind: entry ? ClipboardHistory.entryKind(entry) : ""
+          readonly property var paths: entry ? ClipboardHistory.filePaths(entry) : []
+          readonly property string imagePath: !entry ? ""
+            : kind === "image" ? String(entry.path || "")
+            : kind === "link" ? String(meta.image || "")
+            : paths.length === 1 && ClipboardHistory.isImagePath(paths[0]) ? paths[0]
+            : ""
+          readonly property bool waiting: kind === "link" && !entry.meta && root.metaQueue.length + (root.metaJobKey ? 1 : 0) > 0
+          readonly property bool manualOnly: kind === "link" && !entry.meta && !ClipboardHistory.autoFetchable(ClipboardHistory.linkUrl(entry))
+          readonly property int textLimit: 20000
+
+          anchors.left: divider.right
+          anchors.right: parent.right
+          anchors.top: topLine.bottom
+          anchors.bottom: bottomLine.top
+          visible: entry !== null
+
+          Flickable {
+            id: reader
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.bottom: summaryLine.top
+            anchors.leftMargin: Style.space(24)
+            anchors.rightMargin: Style.space(24)
+            contentHeight: readerColumn.height + Style.space(40)
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            function scroll(direction) {
+              contentY = Math.max(0, Math.min(contentY + direction * Style.space(92), Math.max(0, contentHeight - height)))
+            }
+
+            Connections {
+              target: root
+              function onActiveHistoryIndexChanged() { reader.contentY = 0 }
+            }
+
+            Column {
+              id: readerColumn
+              y: Style.space(20)
+              width: reader.width
+              spacing: Style.space(14)
+
               Item {
-                id: previewArea
-                anchors.left: parent.left
-                anchors.leftMargin: root.contentMargin
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: infoBlock.top
-                anchors.bottomMargin: root.contentSpacing
-                visible: detail.entry !== null
-                clip: true
+                id: picture
+                // Fit the whole image, unless that leaves it too narrow to read: then fill the width and scroll.
+                readonly property bool measured: detail.kind === "image" && !!detail.meta.width && !!detail.meta.height
+                readonly property real aspect: measured ? detail.meta.width / detail.meta.height : 16 / 9
+                readonly property real room: reader.height - Style.space(40)
+                readonly property real fullWidth: measured ? Math.min(reader.width, detail.meta.width) : reader.width
+                readonly property bool tall: measured && room * aspect < fullWidth * 0.55
+
+                width: parent.width
+                height: detail.kind === "link" ? Math.min(room * 0.6, width / aspect)
+                  : !measured ? room
+                  : tall ? fullWidth / aspect
+                  : Math.min(room, fullWidth / aspect)
+                visible: detail.imagePath.length > 0
 
                 SizedImage {
-                  id: previewImage
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                  height: detail.kind === "link" ? Math.min(parent.height * 0.62, width * 9 / 16) : parent.height
-                  visible: detail.imagePath.length > 0
+                  anchors.fill: parent
                   url: detail.imagePath ? Util.fileUrl(detail.imagePath) : ""
+                  horizontalAlignment: Image.AlignLeft
                   verticalAlignment: Image.AlignTop
-                  asynchronous: true
-                  smooth: true
                 }
 
                 Rectangle {
-                  visible: detail.meta.kind === "video" && previewImage.visible
-                  anchors.horizontalCenter: previewImage.horizontalCenter
-                  anchors.verticalCenter: previewImage.verticalCenter
+                  visible: detail.meta.kind === "video"
+                  anchors.centerIn: parent
                   width: Style.space(56)
                   height: width
                   radius: width / 2
@@ -905,196 +1136,166 @@ Item {
                   Text {
                     anchors.centerIn: parent
                     anchors.horizontalCenterOffset: Style.space(2)
-                    text: ""
+                    text: "\uf04b"
                     color: "#ffffff"
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.heading
                   }
                 }
-
-                Column {
-                  visible: detail.kind === "link"
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: previewImage.visible ? previewImage.bottom : parent.top
-                  anchors.topMargin: previewImage.visible ? root.contentSpacing : 0
-                  spacing: Style.space(6)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    width: parent.width
-                    text: detail.meta.title || ClipboardHistory.linkUrl(detail.entry)
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.title
-                    font.bold: true
-                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-                    maximumLineCount: 3
-                    elide: Text.ElideRight
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    width: parent.width
-                    visible: text.length > 0
-                    text: detail.meta.description || ""
-                    color: root.foreground
-                    opacity: 0.72
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 4
-                    elide: Text.ElideRight
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    width: parent.width
-                    visible: text.length > 0
-                    text: detail.meta.failed ? "No preview (Ctrl+R retries)"
-                      : detail.waiting ? "Loading preview…"
-                      : detail.manualOnly ? "One-time link: Ctrl+R loads its preview"
-                      : ""
-                    color: root.foreground
-                    opacity: 0.5
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-                }
-
-                Rectangle {
-                  visible: detail.kind === "color"
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                  height: parent.height * 0.6
-                  radius: root.cornerRadius
-                  color: detail.kind === "color" ? ClipboardHistory.colorValue(detail.entry) : "transparent"
-                  border.width: 1
-                  border.color: Util.alpha(root.foreground, 0.2)
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: detail.kind === "text" || detail.kind === "color" || (detail.kind === "file" && !previewImage.visible)
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                  anchors.topMargin: detail.kind === "color" ? parent.height * 0.6 + root.contentSpacing : 0
-                  anchors.bottom: parent.bottom
-                  text: detail.entry ? ClipboardHistory.fullText(detail.entry).slice(0, 8192) : ""
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: detail.kind === "color" ? Style.font.heading : Style.font.body
-                  wrapMode: Text.WrapAnywhere
-                  elide: Text.ElideRight
-                  verticalAlignment: Text.AlignTop
-                }
               }
 
-              Column {
-                id: infoBlock
-                visible: detail.entry !== null
-                anchors.left: parent.left
-                anchors.leftMargin: root.contentMargin
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                spacing: Style.space(5)
+              Rectangle {
+                visible: detail.kind === "color"
+                width: parent.width
+                height: Style.space(200)
+                color: visible ? ClipboardHistory.colorValue(detail.entry) : "transparent"
+                border.width: 1
+                border.color: Util.alpha(root.foreground, 0.2)
+              }
 
-                Rectangle {
-                  width: parent.width
-                  height: Style.normalBorderWidth
-                  color: Util.alpha(root.border, 0.28)
-                }
+              Label {
+                width: parent.width
+                visible: detail.kind === "link" && text.length > 0
+                text: detail.meta.title || ""
+                font.pixelSize: Style.font.heading
+                font.bold: true
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+              }
 
-                Text {
-                  textFormat: Text.PlainText
-                  text: "Information"
-                  color: root.foreground
-                  opacity: 0.55
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                }
+              Label {
+                width: parent.width
+                visible: detail.kind === "link" && text.length > 0
+                text: detail.meta.description || ""
+                color: root.soft
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                lineHeight: 1.25
+              }
 
-                Repeater {
-                  model: detail.fields
+              Label {
+                width: parent.width
+                visible: detail.kind !== "image" && !(detail.kind === "file" && picture.visible)
+                text: detail.entry ? ClipboardHistory.fullText(detail.entry).slice(0, detail.textLimit) : ""
+                color: detail.kind === "link" ? root.dim : root.foreground
+                font.pixelSize: detail.kind === "link" ? root.textSize : Style.font.title
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                elide: Text.ElideNone
+                lineHeight: 1.25
+              }
 
-                  delegate: Item {
-                    required property var modelData
-                    width: infoBlock.width
-                    height: fieldValue.implicitHeight
-
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.left: parent.left
-                      text: modelData.label
-                      color: root.foreground
-                      opacity: 0.55
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                    }
-
-                    Text {
-                      id: fieldValue
-                      textFormat: Text.PlainText
-                      anchors.right: parent.right
-                      width: parent.width * 0.68
-                      horizontalAlignment: Text.AlignRight
-                      text: modelData.value
-                      color: root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      elide: Text.ElideMiddle
-                      wrapMode: Text.NoWrap
-                    }
-                  }
-                }
+              Label {
+                width: parent.width
+                visible: text.length > 0
+                text: detail.meta.failed && detail.kind === "link" ? "No preview (Ctrl+R retries)"
+                  : detail.waiting ? "Loading preview…"
+                  : detail.manualOnly ? "One-time link: Ctrl+R loads its preview"
+                  : detail.kind === "text" && detail.entry.text.length > detail.textLimit ? "Only the start is shown here. Pasting includes everything."
+                  : ""
+                color: root.dim
+                font.pixelSize: root.smallSize
               }
             }
           }
 
-          Column {
-            anchors.centerIn: parent
-            spacing: Style.space(8)
-            visible: displayModel.count === 0
-
-            Text {
-              text: "󰅌"
-              color: root.selectedText
-              opacity: 0.8
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.displayLarge
-              horizontalAlignment: Text.AlignHCenter
-              width: parent.width
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: root.history.length === 0 ? "Clipboard is empty"
-                : root.filterText ? "No matches for “" + root.filterText + "”"
-                : "Nothing in " + ClipboardHistory.filterLabels[root.kindFilter]
-              color: root.foreground
-              opacity: 0.7
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              horizontalAlignment: Text.AlignHCenter
-              width: parent.width
-            }
+          Label {
+            id: summaryLine
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: Style.space(24)
+            anchors.rightMargin: Style.space(24)
+            height: Style.space(40)
+            verticalAlignment: Text.AlignVCenter
+            text: ClipboardHistory.summary(detail.entry, root.now)
+            color: root.dim
+            font.pixelSize: root.smallSize
           }
         }
 
-        Text {
-          textFormat: Text.PlainText
-          width: parent.width
-          height: root.footerHeight
-          verticalAlignment: Text.AlignVCenter
-          text: "↵ Paste   ⇧↵ Copy   ⌥↵ Open   Tab Filter   Ctrl+P Pin   Ctrl+R Refresh preview   Del Remove"
-          color: root.foreground
-          opacity: 0.45
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
+        Label {
+          anchors.centerIn: resultList
+          width: resultList.width - root.margin * 2
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          visible: root.matches.length === 0
+          text: root.filterText ? "No matches for “" + root.filterText + "”"
+            : root.kindFilter === "pinned" ? "No pins yet. Press Ctrl+P on any entry."
+            : root.history.length === 0 ? "Clipboard is empty"
+            : "Nothing in " + ClipboardHistory.filterLabels[root.kindFilter]
+          color: root.dim
+        }
+
+        Rectangle {
+          id: bottomLine
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.bottom: footer.top
+          height: 1
+          color: root.line
+        }
+
+        Row {
+          id: footer
+          readonly property bool showPins: root.ctrlHeld && !root.editKey
+          readonly property var hints: {
+            if (root.editKey) return [["↵", "Save name"], ["Esc", "Cancel"]]
+            if (root.kindFilter === "pinned") return [["↵", "Paste"], ["⇧↵", "Copy"], ["Ctrl+E", "Rename"], ["Alt+↑↓", "Reorder"], ["Ctrl+P", "Unpin"], ["→", "All"]]
+            var list = [["↵", "Paste"], ["⇧↵", "Copy"], ["Hold Ctrl", "Pins"], ["Ctrl+↓", "Next day"], ["⇧↓", "Scroll preview"], ["Ctrl+P", root.activeEntry && root.activeEntry.pinned ? "Unpin" : "Pin"], ["Del", "Remove"]]
+            if (detail.kind && detail.kind !== "text" && detail.kind !== "color") list.splice(2, 0, ["Alt+↵", "Open"])
+            return list
+          }
+
+          anchors.left: parent.left
+          anchors.leftMargin: root.margin
+          anchors.right: parent.right
+          anchors.rightMargin: root.margin
+          anchors.bottom: parent.bottom
+          height: Style.space(38)
+          spacing: Style.space(20)
+          clip: true
+
+          Repeater {
+            model: footer.showPins ? root.pins.slice(0, 9) : footer.hints
+
+            delegate: Row {
+              id: hint
+              required property var modelData
+              required property int index
+              readonly property bool isPin: typeof modelData === "number"
+              readonly property var pin: isPin ? root.history[modelData] : null
+
+              height: footer.height
+              spacing: Style.space(6)
+
+              Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: hint.isPin ? String(hint.index + 1) : hint.modelData[0]
+                color: hint.isPin ? root.accent : root.soft
+                font.pixelSize: hint.isPin ? root.textSize : root.smallSize
+              }
+
+              Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: hint.isPin ? (hint.pin ? hint.pin.pinName || ClipboardHistory.defaultPinName(hint.pin) : "") : hint.modelData[1]
+                color: hint.isPin ? root.foreground : root.dim
+                font.pixelSize: hint.isPin ? root.textSize : root.smallSize
+
+                MouseArea {
+                  anchors.fill: parent
+                  enabled: hint.isPin
+                  cursorShape: hint.isPin ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: root.paste(hint.modelData, false)
+                }
+              }
+            }
+          }
+
+          Label {
+            anchors.verticalCenter: parent.verticalCenter
+            visible: footer.showPins && root.pins.length === 0
+            text: "No pins yet"
+            color: root.dim
+            font.pixelSize: root.smallSize
+          }
         }
       }
     }
